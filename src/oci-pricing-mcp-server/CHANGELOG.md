@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0
+
 ### Breaking Changes
 
 - Install the server as `oracle.oci-pricing-mcp-server` and migrate MCP clients that launch the old Python script to the installed command of the same name. The `oci-pricing-mcp` command remains an alias for one release.
@@ -15,6 +17,7 @@
 ### Fixed
 
 - Correct the missing package layout and console entry point so wheel and source distributions include the server implementation and can be installed outside the checkout.
+- Reject well-formed but unknown currency codes (for example `ZZZ`) with `invalid-currency-format` in `pricing_get_sku` and `pricing_search_name`. Babel's `get_currency_name()` returns unknown codes unchanged, so every three-letter code passed validation and was sent to the Price List API.
 
 ### Security
 

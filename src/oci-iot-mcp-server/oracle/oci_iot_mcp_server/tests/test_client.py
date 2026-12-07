@@ -49,8 +49,6 @@ def test_get_iot_client_caches_per_profile(monkeypatch, tmp_path):
             "security_token_file": str(token_file),
         }
 
-    expected_user_agent = _expected_user_agent()
-
     monkeypatch.setattr(client.oci.config, "from_file", fake_from_file)
     monkeypatch.setattr(
         client.oci.signer,
@@ -75,14 +73,12 @@ def test_get_iot_client_caches_per_profile(monkeypatch, tmp_path):
 
     assert default_client["profile"] == "DEFAULT"
     assert alt_client["profile"] == "ALT"
-    assert default_client["user_agent"] == expected_user_agent
-    assert alt_client["user_agent"] == expected_user_agent
+    assert default_client["user_agent"] == _expected_user_agent()
+    assert alt_client["user_agent"] == _expected_user_agent()
     assert default_client is not alt_client
 
 
 def test_get_iot_client_auto_falls_back_to_api_key_when_no_security_token(monkeypatch):
-    expected_user_agent = _expected_user_agent()
-
     monkeypatch.setenv("OCI_IOT_AUTH_TYPE", "auto")
     monkeypatch.setattr(
         client.oci.config,
@@ -112,7 +108,7 @@ def test_get_iot_client_auto_falls_back_to_api_key_when_no_security_token(monkey
     built_client = client.get_iot_client("DEFAULT")
 
     assert built_client["signer"]["kind"] == "api_key"
-    assert built_client["config"]["additional_user_agent"] == expected_user_agent
+    assert built_client["config"]["additional_user_agent"] == _expected_user_agent()
 
 
 def test_get_iot_client_security_token_uses_private_key_pass_phrase(monkeypatch, tmp_path):
@@ -241,6 +237,7 @@ def test_get_iot_client_uses_instance_principal_delegation_when_configured(monke
 
     built_client = client.get_iot_client()
 
+    assert built_client["config"]["additional_user_agent"] == _expected_user_agent()
     assert observed == {"delegation_token": "delegation-token-123"}
     assert built_client["signer"] is signer
     assert built_client["config"]["region"] == "us-ashburn-1"
@@ -278,6 +275,7 @@ def test_get_iot_client_uses_resource_principal_delegation_when_configured(monke
 
     built_client = client.get_iot_client()
 
+    assert built_client["config"]["additional_user_agent"] == _expected_user_agent()
     assert observed == {"delegation_token": "delegation-token-456", "path_provider": None}
     assert built_client["signer"] is signer
     assert built_client["config"]["region"] == "us-sanjose-1"

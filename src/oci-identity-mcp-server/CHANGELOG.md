@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 3.1.0
+
+### Changed
+
+- Upgraded the server runtime to FastMCP 4.2.2. Tool listings now include display titles.
+- Updated the locked dnspython version to 2.9.2.
+
 ## 3.0.4
 
 ### Fixed

@@ -1,8 +1,10 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 from oci.exceptions import ConfigFileNotFound, InvalidConfig
 from oci.iot.models import (
     DigitalTwinAdapterInboundEnvelope,
@@ -681,19 +683,50 @@ def test_build_iot_data_api_url_uses_oke_region_default(monkeypatch):
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [200, 503])
+async def test_list_raw_data_over_mcp_preserves_data_api_result(monkeypatch, status_code):
+    payload = {"items": [{"id": "record1"}]} if status_code == 200 else {"message": "Service unavailable"}
+    request = httpx.Request(
+        "GET", "https://group.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain/rawData"
+    )
+    get = Mock(return_value=httpx.Response(status_code, json=payload, request=request))
+    monkeypatch.setattr(server.httpx, "get", get)
+
+    async with Client(server.mcp) as client:
+        result = await client.call_tool(
+            "list_raw_data",
+            {
+                "iot_domain_group_short_id": "group",
+                "iot_domain_short_id": "domain",
+                "region": "us-phoenix-1",
+                "access_token": "example-token",
+            },
+        )
+
+    assert get.call_args.args == (str(request.url),)
+    if status_code == 200:
+        assert result.structured_content == payload
+    else:
+        assert result.structured_content["ok"] is False
+        assert result.structured_content["error"]["code"] == "data_plane_http_error"
+        assert result.structured_content["error"]["details"]["status_code"] == 503
+
+
 def test_call_iot_data_api_handles_json_text_and_structured_errors(monkeypatch):
     captured = {}
     monkeypatch.setattr(server, "_get_iot_data_api_access_token", lambda access_token=None: "token-123")
     monkeypatch.setattr(
         server,
         "_build_iot_data_api_url",
-        lambda **kwargs: "https://example.com/ords/domain-short/rawData",
+        lambda **kwargs: "https://group-short.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain-short/rawData",
     )
 
-    def fake_get(url, *, headers, timeout):
+    def fake_get(url, *, headers, timeout, follow_redirects):
         captured["url"] = url
         captured["headers"] = {key.lower(): value for key, value in headers.items()}
         captured["timeout"] = timeout
+        captured["follow_redirects"] = follow_redirects
         return httpx.Response(
             200,
             headers={"Content-Type": "application/json"},
@@ -717,11 +750,12 @@ def test_call_iot_data_api_handles_json_text_and_structured_errors(monkeypatch):
     assert captured["headers"]["accept"] == "application/json"
     assert captured["headers"]["opc-request-id"] == "opc-1"
     assert captured["timeout"] == 30.0
+    assert captured["follow_redirects"] is False
 
     monkeypatch.setattr(
         server.httpx,
         "get",
-        lambda url, *, headers, timeout: httpx.Response(
+        lambda url, *, headers, timeout, follow_redirects: httpx.Response(
             200,
             headers={"Content-Type": "text/plain"},
             text="plain text",
@@ -736,7 +770,7 @@ def test_call_iot_data_api_handles_json_text_and_structured_errors(monkeypatch):
 
     logged = []
     monkeypatch.setattr(server.logger, "error", lambda message: logged.append(message))
-    request = httpx.Request("GET", "https://example.com/ords/domain-short/rawData")
+    request = httpx.Request("GET", "https://group-short.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain-short/rawData")
     response = httpx.Response(
         500,
         headers={"Content-Type": "application/json"},
@@ -746,7 +780,7 @@ def test_call_iot_data_api_handles_json_text_and_structured_errors(monkeypatch):
     monkeypatch.setattr(
         server.httpx,
         "get",
-        lambda url, *, headers, timeout: (_ for _ in ()).throw(
+        lambda url, *, headers, timeout, follow_redirects: (_ for _ in ()).throw(
             httpx.HTTPStatusError("boom", request=request, response=response)
         ),
     )
@@ -764,7 +798,7 @@ def test_call_iot_data_api_handles_json_text_and_structured_errors(monkeypatch):
     monkeypatch.setattr(
         server.httpx,
         "get",
-        lambda url, *, headers, timeout: (_ for _ in ()).throw(httpx.TimeoutException("slow")),
+        lambda url, *, headers, timeout, follow_redirects: (_ for _ in ()).throw(httpx.TimeoutException("slow")),
     )
     result = server._call_iot_data_api(
         resource_path="/rawData",
@@ -777,7 +811,7 @@ def test_call_iot_data_api_handles_json_text_and_structured_errors(monkeypatch):
     monkeypatch.setattr(
         server.httpx,
         "get",
-        lambda url, *, headers, timeout: (_ for _ in ()).throw(
+        lambda url, *, headers, timeout, follow_redirects: (_ for _ in ()).throw(
             httpx.RequestError("network down", request=httpx.Request("GET", url))
         ),
     )
@@ -1811,9 +1845,13 @@ async def test_list_all_digital_twin_relationships_rejects_out_of_bounds_fastmcp
     field,
     value,
     message,
+    monkeypatch,
 ):
+    list_records = Mock()
+    monkeypatch.setattr(server, "list_all_digital_twin_relationships_records", list_records)
+
     async with Client(server.mcp) as client:
-        with pytest.raises(Exception, match=message):
+        with pytest.raises(ToolError, match=message):
             await client.call_tool(
                 "list_all_digital_twin_relationships",
                 {
@@ -1821,6 +1859,8 @@ async def test_list_all_digital_twin_relationships_rejects_out_of_bounds_fastmcp
                     field: value,
                 },
             )
+
+    list_records.assert_not_called()
 
 
 def test_get_digital_twin_instance_full_returns_raw_sdk_payload(monkeypatch):
@@ -2134,12 +2174,12 @@ def test_response_mutation_tools_return_response_metadata(monkeypatch, case):
             {
                 "iot_domain_id": "domain-1",
                 "type": "ORDS",
-                "db_allowed_identity_domain_host": "identity.example.com",
+                "db_allowed_identity_domain_host": "idcs-example.identity.oraclecloud.com",
                 "if_match": "etag-1",
                 "opc_request_id": "req-1",
                 "opc_retry_token": "retry-1",
             },
-            {"db_allowed_identity_domain_host": "identity.example.com"},
+            {"db_allowed_identity_domain_host": "idcs-example.identity.oraclecloud.com"},
         ),
         (
             "APEX",
