@@ -24,6 +24,8 @@
 
 ### Changed
 
+- The `get_latest_twin_state` tool description now states that it examines up to 20 returned records per collection.
+
 - Clarify which instance reader to use for a complete model lookup and how to follow its continuation token.
 
 - Direct current telemetry lookups to twin content with metadata and explain how to report missing readings and observation times.

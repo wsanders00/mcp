@@ -1,4 +1,5 @@
 import pytest
+from fastmcp import Client
 
 from oci.iot.models import (
     DigitalTwinAdapterInboundEnvelope,
@@ -67,6 +68,16 @@ def test_server_get_twin_platform_context_serializes_nested_adapter(monkeypatch)
 
     assert payload["ok"] is True
     assert payload["data"]["adapter"]["id"] == "ocid1.digitaltwinadapter.oc1..aaaa"
+
+
+@pytest.mark.asyncio
+async def test_latest_twin_state_catalog_describes_bound_and_current_reading_tool():
+    async with Client(server.mcp) as client:
+        tools = await client.list_tools()
+    description = next(tool.description for tool in tools if tool.name == "get_latest_twin_state")
+    assert "up to 20 returned records per collection" in description
+    assert "get_digital_twin_instance_content" in description
+    assert "should_include_metadata=true" in description
 
 
 def test_server_get_latest_twin_state_returns_success_envelope(monkeypatch):

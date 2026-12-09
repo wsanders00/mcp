@@ -3124,7 +3124,8 @@ def derive_domain_context(
 
 @tool(
     description=(
-        "Summarizes snapshot, historized, raw-command, and rejected-data records for one twin. "
+        "Examines up to 20 returned records per collection for one twin and summarizes the latest "
+        "snapshot, historized, raw-command, and rejected-data records among them. "
         "For a current telemetry reading, use get_digital_twin_instance_content with should_include_metadata=true. "
         "Report the measured value and its own observation time. If only the value is available, "
         "report its time as unknown. If a successful read contains no measurement, report both "
