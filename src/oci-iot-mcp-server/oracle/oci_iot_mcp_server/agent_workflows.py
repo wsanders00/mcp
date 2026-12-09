@@ -1,5 +1,4 @@
 import os
-import re
 from datetime import UTC, datetime
 
 from .control_plane import (
@@ -22,6 +21,7 @@ from .data_plane import (
 )
 from .errors import error_result
 from .domain_context import derive_domain_context
+from .polling import observation_time_key
 from .resolvers import resolve_twin_for_tool
 
 
@@ -35,27 +35,15 @@ def _latest_by_field(rows: list[dict], field_name: str) -> dict | None:
     return max(rows, key=lambda row: row.get(field_name) or "")
 
 
-_OBSERVATION_TIME = re.compile(
-    r"(\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:[0-5]\d)",
-    re.ASCII,
-)
-
-
 def _latest_observation(rows: list[dict]) -> tuple[dict | None, str | None]:
     latest = rows[0] if rows else None
     latest_key = None
     observed_at = None
     for row in rows:
         value = row.get("time_observed")
-        if not isinstance(value, str) or not (match := _OBSERVATION_TIME.fullmatch(value)):
+        key = observation_time_key(value)
+        if key is None:
             continue
-        seconds, fraction, offset = match.groups()
-        try:
-            instant = datetime.fromisoformat(seconds + offset.upper())
-        except ValueError:
-            continue
-        # Compare whole instants first and keep all fractional digits beyond datetime's microseconds.
-        key = (instant, (fraction or "").rstrip("0"))
         if latest_key is None or key > latest_key:
             latest_key = key
             latest = row

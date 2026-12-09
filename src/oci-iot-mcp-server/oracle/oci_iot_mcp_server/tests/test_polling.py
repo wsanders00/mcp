@@ -102,6 +102,21 @@ def test_wait_for_snapshot_update_returns_first_record_after_since():
     assert result["value"] == 72
 
 
+def test_wait_for_snapshot_update_preserves_fractional_precision():
+    equal = {"time_observed": "2026-03-26T13:00:00.1234567+01:00"}
+    newer = {"time_observed": "2026-03-26T12:00:00.123456789Z"}
+    sleeps = []
+    result = wait_for_snapshot_update(
+        fetch_rows=lambda: [equal, newer],
+        since="2026-03-26T12:00:00.123456700Z",
+        timeout_seconds=2,
+        sleep=sleeps.append,
+        monotonic=iter([0.0, 0.2, 2.1]).__next__,
+    )
+    assert result == newer
+    assert sleeps == []
+
+
 def test_wait_for_snapshot_update_times_out_when_no_rows_are_newer():
     rows = iter(
         [
@@ -111,7 +126,8 @@ def test_wait_for_snapshot_update_times_out_when_no_rows_are_newer():
                     "content_path": "temperature",
                     "value": 71,
                     "time_observed": "2026-03-26T11:59:59Z",
-                }
+                },
+                {"time_observed": "2026-03-26T13:00:00.1234567+01:00"},
             ]
         ]
     )
@@ -120,7 +136,7 @@ def test_wait_for_snapshot_update_times_out_when_no_rows_are_newer():
 
     result = wait_for_snapshot_update(
         fetch_rows=lambda: next(rows),
-        since="2026-03-26T12:00:00Z",
+        since="2026-03-26T12:00:00.123456700Z",
         timeout_seconds=2,
         sleep=lambda seconds: sleeps.append(seconds),
         monotonic=ticks,

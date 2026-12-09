@@ -36,6 +36,8 @@
 
 ### Fixed
 
+- `wait_for_twin_update` now detects observations after the cursor even when they differ only beyond microsecond precision.
+
 - Select snapshot and historized records in `get_latest_twin_state` by their observation time, accounting for UTC offsets and fractional seconds. Report a null observation time when none is available.
 
 - Resolve friendly domain names/short IDs and twin names across SDK pages instead of claiming absence or uniqueness from the first page. Lookup requests 100 rows per page, bounded by 100 pages or 10,000 returned rows; incomplete or repeated-token scans fail with `incomplete_lookup` and OCID retry guidance. Additional list calls add latency. Ambiguity may return early with only the first two distinct matching candidates; public list-tool shapes are unchanged.
