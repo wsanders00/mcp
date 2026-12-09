@@ -1236,7 +1236,10 @@ def list_digital_twin_models_page(
     )
 
 @tool(
-    description="Lists digital twin instances in a specified IoT domain."
+    description=(
+        "Returns one page of twin rows without a continuation token. For a complete list in a domain, "
+        "including all twins associated with a model OCID, use list_digital_twin_instances_page."
+    )
 )
 def list_digital_twin_instances(
     iot_domain_id: Annotated[str, "The IoT domain identifier"],
@@ -1273,8 +1276,10 @@ def list_digital_twin_instances(
 
 @tool(
     description=(
-        "Lists one SDK page of digital twin instances and returns pagination metadata. "
-        "Pass the returned opc_next_page value as page to request the next page."
+        "Lists one page of twins in an IoT domain with continuation metadata. To find every twin "
+        "associated with a model OCID, pass iot_domain_id and digital_twin_model_id. Keep the filters "
+        "and pass result.opc_next_page as page until a successful response has no next token. "
+        "If the scan stops early, report it as incomplete."
     )
 )
 def list_digital_twin_instances_page(
@@ -3117,7 +3122,15 @@ def derive_domain_context(
     return _as_tool_result(context)
 
 
-@tool(description="Return the latest observed snapshot, historized, raw-command, and rejected-data records for a twin.")
+@tool(
+    description=(
+        "Summarizes snapshot, historized, raw-command, and rejected-data records for one twin. "
+        "For a current telemetry reading, use get_digital_twin_instance_content with should_include_metadata=true. "
+        "Report the measured value and its own observation time. If only the value is available, "
+        "report its time as unknown. If a successful read contains no measurement, report both "
+        "the reading and observation time as unknown from this source."
+    )
+)
 def get_latest_twin_state(
     digital_twin_instance_id: Annotated[str | None, "The digital twin instance OCID"] = None,
     digital_twin_instance_name: Annotated[str | None, "The digital twin instance display name"] = None,

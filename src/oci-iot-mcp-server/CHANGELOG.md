@@ -24,6 +24,10 @@
 
 ### Changed
 
+- Clarify which instance reader to use for a complete model lookup and how to follow its continuation token.
+
+- Direct current telemetry lookups to twin content with metadata and explain how to report missing readings and observation times.
+
 - Document the immutable Moon lock and repository setup for development.
 
 - Use `oracle-mcp-common` for OCI credential resolution, retaining IoT's existing eight authentication modes and deprecated `OCI_IOT_*` aliases. Canonical `OCI_MCP_*` settings take precedence, and conflicting inline/path delegation or OKE token inputs now fail closed.
