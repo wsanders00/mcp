@@ -89,7 +89,7 @@ invalidates previous handles. This remains fixture-only behavior.
 
 ## Shared cloud-disabled catalog
 
-`server.main --shared-http-cloud-disabled` serves the actual 72-tool FastMCP
+`server.main --shared-http-cloud-disabled` serves the actual 73-tool FastMCP
 registry at `/mcp` using stateless Streamable HTTP. A FastMCP `on_call_tool`
 middleware rejects every tool invocation before registry lookup and tool
 execution, including calls for unknown tool names. Tool discovery remains
@@ -101,7 +101,7 @@ All `/mcp` requests and `GET /healthz` require a configured bearer token. The
 caller mapping is loaded at startup from a regular file owned by the process UID
 with mode `0600`; bearer tokens must be at least 32 ASCII characters. Host and
 Origin checks accept only the configured local loopback names. Health returns
-`{"cloud_access":"disabled","tool_count":72}` and contains no caller or
+`{"cloud_access":"disabled","tool_count":73}` and contains no caller or
 credential data. Uvicorn access logging is disabled.
 
 Stateless transport removes the fixture's cumulative 32-session issue for this
@@ -120,7 +120,7 @@ All tokens/data in disposable tests are generated local fixtures, not OCI secret
 ## Shared read-only OCI mode
 
 `server.main --shared-http-read-only --caller-config PATH --read-policy PATH`
-serves the same stateless 72-tool catalog while enabling only `get_iot_domain`
+serves the same stateless 73-tool catalog while enabling only `get_iot_domain`
 and `get_digital_twin_model`. The private version-1 policy binds one region,
 security-token profile/configuration, tenancy, domain group, domain,
 compartment, one explicit model ID, credential generation, and exactly two
@@ -140,7 +140,7 @@ paths for the configured domain and model allowlist, with TLS verification,
 no redirects, no proxy environment inheritance, no retry, and bounded
 connect/read timeouts. Domain response identity, group, and compartment and
 model response identity and domain are checked before returning data. Errors
-are sanitized. Health reports `cloud_access: read_only`, `tool_count: 72`, and
+are sanitized. Health reports `cloud_access: read_only`, `tool_count: 73`, and
 the sorted names of the two enabled tools.
 
 This is an implementation contract. Offline unit tests use mocked SDK clients;

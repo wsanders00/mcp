@@ -50,6 +50,7 @@ from .control_plane import (
     list_all_digital_twin_relationships_records,
     list_digital_twin_adapters_page_record,
     list_digital_twin_adapters_records,
+    list_digital_twin_instances_page_record,
     list_digital_twin_instances_records,
     list_digital_twin_models_page_record,
     list_digital_twin_models_records,
@@ -1255,6 +1256,45 @@ def list_digital_twin_instances(
         _delegate(
             f"Error listing digital twin instances for domain {iot_domain_id}",
             list_digital_twin_instances_records,
+            iot_domain_id=iot_domain_id,
+            display_name=display_name,
+            page=page,
+            lifecycle_state=lifecycle_state,
+            sort_order=sort_order,
+            sort_by=sort_by,
+            opc_request_id=opc_request_id,
+            digital_twin_model_id=digital_twin_model_id,
+            digital_twin_model_spec_uri=digital_twin_model_spec_uri,
+            connectivity_type=connectivity_type,
+            id=id,
+            limit=limit,
+        )
+    )
+
+@tool(
+    description=(
+        "Lists one SDK page of digital twin instances and returns pagination metadata. "
+        "Pass the returned opc_next_page value as page to request the next page."
+    )
+)
+def list_digital_twin_instances_page(
+    iot_domain_id: Annotated[str, "The IoT domain identifier"],
+    display_name: Annotated[Optional[str], "Filter by display name"] = None,
+    page: Annotated[Optional[str], "Continuation token returned by the previous page"] = None,
+    lifecycle_state: Annotated[Optional[str], "Filter by lifecycle state"] = None,
+    sort_order: Annotated[Optional[str], "Sort order"] = None,
+    sort_by: Annotated[Optional[str], "Sort field"] = None,
+    opc_request_id: Annotated[Optional[str], "A unique Oracle-assigned identifier for the request"] = None,
+    digital_twin_model_id: Annotated[Optional[str], "Filter by digital twin model OCID"] = None,
+    digital_twin_model_spec_uri: Annotated[Optional[str], "Filter by digital twin model specification URI"] = None,
+    connectivity_type: Annotated[Optional[str], "Filter by connectivity type: DIRECT, INDIRECT, GATEWAY, or NONE"] = None,
+    id: Annotated[Optional[str], "Filter by digital twin instance identifier"] = None,
+    limit: Annotated[int, "The limit of results"] = 1000,
+):
+    return _result_payload(
+        _delegate(
+            f"Error listing digital twin instance page for domain {iot_domain_id}",
+            list_digital_twin_instances_page_record,
             iot_domain_id=iot_domain_id,
             display_name=display_name,
             page=page,

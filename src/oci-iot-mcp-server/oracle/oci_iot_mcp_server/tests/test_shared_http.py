@@ -46,13 +46,13 @@ def make_app():
     return app, original_middleware
 
 
-def test_shared_http_lists_actual_72_tool_catalog_and_health_is_authenticated():
+def test_shared_http_lists_actual_73_tool_catalog_and_health_is_authenticated():
     app, original = make_app()
     try:
         with TestClient(app) as client:
             health = client.get("/healthz", headers=HEADERS)
             assert health.status_code == 200
-            assert health.json() == {"cloud_access": "disabled", "tool_count": 72}
+            assert health.json() == {"cloud_access": "disabled", "tool_count": 73}
 
             init = rpc(client, 1, "initialize", {
                 "protocolVersion": "2025-03-26", "capabilities": {},
@@ -62,9 +62,10 @@ def test_shared_http_lists_actual_72_tool_catalog_and_health_is_authenticated():
             listing = rpc(client, 2, "tools/list", {})
             assert listing.status_code == 200, listing.text
             tools = payload(listing)["result"]["tools"]
-            assert len(tools) == SUPPORTED_TOOL_COUNT == 72
+            assert len(tools) == SUPPORTED_TOOL_COUNT == 73
             assert {tool["name"] for tool in tools} >= {
                 "list_compartments", "get_data_api_token", "health_check",
+                "list_digital_twin_instances", "list_digital_twin_instances_page",
             }
     finally:
         server.mcp.middleware[:] = original

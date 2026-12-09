@@ -10,6 +10,8 @@
 
 ### Added
 
+- Add `list_digital_twin_instances_page` to return one SDK page with continuation and request metadata.
+
 - Add opt-in full-registry shared HTTP with loopback bearer/Host/Origin checks, authenticated service binding, initialized Common OCI context and auth drift refusal. Native service staging is separate from deployment; owner refresh requires an explicit restart.
 
 - Add an authenticated shared HTTP read-only mode with policy-bound IoT domain and digital-twin model GET access.

@@ -16,7 +16,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from starlette.responses import JSONResponse, PlainTextResponse
 
-SUPPORTED_TOOL_COUNT = 72
+SUPPORTED_TOOL_COUNT = 73
 _TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{32,}\Z")
 
 

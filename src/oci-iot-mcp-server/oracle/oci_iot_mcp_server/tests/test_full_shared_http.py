@@ -55,7 +55,7 @@ def test_full_registry_uses_normal_handlers_and_authenticated_binding(synthetic,
         assert binding.json()["auth_binding"]["tenancy"] == "tenant-a"
         rpc(http, 1, "initialize", {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "synthetic", "version": "1"}})
         listing = payload(rpc(http, 2, "tools/list", {}))["result"]["tools"]
-        assert len(listing) == 72
+        assert len(listing) == 73
         read = payload(rpc(http, 3, "tools/call", {"name": "get_iot_domain", "arguments": {"iot_domain_id": "domain-synthetic"}}))["result"]
         assert not read.get("isError", False), read
         write = payload(rpc(http, 4, "tools/call", {"name": "delete_iot_domain", "arguments": {"iot_domain_id": "domain-synthetic"}}))["result"]

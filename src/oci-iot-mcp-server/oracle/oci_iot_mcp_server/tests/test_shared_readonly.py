@@ -76,12 +76,12 @@ def test_health_lists_only_two_enabled_calls_and_nonallowed_calls_are_denied(mon
     try:
         with TestClient(app) as client:
             assert client.get("/healthz", headers=HEADERS).json() == {
-                "cloud_access": "read_only", "tool_count": 72, "enabled_tools": ENABLED_TOOLS,
+                "cloud_access": "read_only", "tool_count": 73, "enabled_tools": ENABLED_TOOLS,
             }
             initialize(client)
             names = ["get_iot_domain", "get_digital_twin_model", "delete_iot_domain", "unknown"]
             listed = payload(rpc(client, 2, "tools/list", {}))["result"]["tools"]
-            assert len(listed) == 72
+            assert len(listed) == 73
             for index, name in enumerate(names, 3):
                 args = ({"iot_domain_id": "domain-id"} if name == "get_iot_domain"
                         else {"digital_twin_model_id": "model-id"} if name == "get_digital_twin_model" else {})
@@ -90,6 +90,11 @@ def test_health_lists_only_two_enabled_calls_and_nonallowed_calls_are_denied(mon
                     assert result["result"]["structuredContent"]["id"] == args.get("iot_domain_id", args.get("digital_twin_model_id"))
                 else:
                     assert result["result"]["isError"] is True
+            page_read = payload(rpc(client, 7, "tools/call", {
+                "name": "list_digital_twin_instances_page",
+                "arguments": {"iot_domain_id": "domain-id", "connectivity_type": "GATEWAY"},
+            }))
+            assert page_read["result"]["isError"] is True
             bad = payload(rpc(client, 8, "tools/call", {
                 "name": "get_iot_domain", "arguments": {"iot_domain_id": "other", "extra": True},
             }))

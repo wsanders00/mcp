@@ -37,14 +37,14 @@ uv run oracle.oci-iot-mcp-server --shared-http-cloud-disabled \
 This mode uses stateless Streamable HTTP at `/mcp`, so it does not consume the
 offline fixture's lifetime session slots. Requests and `/healthz` require a
 configured bearer token and a local Host/Origin. `/healthz` reports only that
-cloud access is disabled and the 72-tool catalog size. Bind/publish the service
+cloud access is disabled and the 73-tool catalog size. Bind/publish the service
 only through an isolated internal container network and a trusted loopback
 forward; this mode does not enable real OCI access.
 
 ### Shared read-only IoT HTTP mode
 
 `--shared-http-read-only` adds an explicitly bounded security-token-backed
-mode. It exposes the existing 72-tool catalog but permits only
+mode. It exposes the existing 73-tool catalog but permits only
 `get_iot_domain` for the exact policy domain and `get_digital_twin_model` for
 an explicit model ID allowlist. Every other tool, target, malformed argument
 set, and unauthorized caller is rejected before OCI client construction.
@@ -73,7 +73,7 @@ uv run oracle.oci-iot-mcp-server --shared-http-read-only \
 ```
 
 The authenticated `/healthz` response reports `cloud_access: read_only`, the
-72-tool catalog size, and the two enabled tool names. This mode grants the
+73-tool catalog size, and the two enabled tool names. This mode grants the
 same configured read-only sandbox permission to each listed caller.
 
 ## Development
@@ -167,6 +167,7 @@ credentials or a live OCI service.
 | list_digital_twin_models | Lists digital twin models in a specified IoT domain |
 | list_digital_twin_models_page | Lists one SDK page of digital twin models and returns pagination metadata |
 | list_digital_twin_instances | Lists digital twin instances in a specified IoT domain |
+| list_digital_twin_instances_page | Lists one SDK page of digital twin instances with continuation and request metadata |
 | list_digital_twin_relationships | Lists digital twin relationships in a specified IoT domain |
 | list_digital_twin_relationships_page | Lists one SDK page of digital twin relationships and returns pagination metadata |
 | list_all_digital_twin_relationships | Lists digital twin relationships across pages up to a bounded max item count |
@@ -315,6 +316,9 @@ For ORDS-backed operator tools, set:
 - `list_digital_twin_instances` supports SDK filters such as `connectivity_type`, model identifiers,
   display name, lifecycle state, sort fields, page token, `id`, and `opc_request_id` while preserving
   the existing list return shape.
+- Use `list_digital_twin_instances_page` when a caller needs the same instance filters plus one page's
+  `opc_next_page`, request ID, page token, limit, and `has_more`. Pass `opc_next_page` as `page` on
+  the next call; each call makes one SDK list request.
 - `list_digital_twin_relationships` supports SDK filters such as display name, content path, source/target
   twin OCIDs, lifecycle state, sort fields, page token, `id`, and `opc_request_id` while preserving the
   existing list return shape.
@@ -323,11 +327,38 @@ For ORDS-backed operator tools, set:
   to count relationships across pages without dumping an unbounded domain.
 - Use `get_digital_twin_instance_full` when inspecting newly released SDK fields before the typed MCP
   response model is updated.
-- List-style SDK tools return a structured payload with a `result` field containing the list of items.
+- The instance list returns rows under `result`. Its page-aware counterpart returns rows under
+  `result.items` alongside continuation and request metadata.
 - Custom operator tools return stable `{ "ok": true, "data": ... }` or `{ "ok": false, "error": ... }`
   envelopes.
-- String-returning tools such as `get_digital_twin_instance_content` and `get_digital_twin_model_spec`
-  return plain text content.
+- `get_digital_twin_instance_content` returns the SDK content payload. Read its modeled fields when
+  it returns an object. String results are delivered as text.
+
+### Find a gateway and report its latest reading
+
+1. Call `list_digital_twin_adapters_page(iot_domain_id=…, display_name=…)`. Compare each
+   row's `name` exactly and collect distinct adapter IDs across pages. After the last page,
+   zero IDs ends the lookup and multiple IDs require an operator choice.
+2. Call `list_digital_twin_instances_page(iot_domain_id=…, connectivity_type="GATEWAY")`.
+   In `result.items`, compare `digital_twin_adapter_id` with the selected adapter ID.
+   Pass `result.opc_next_page` as `page` on the next call, keeping the same filters.
+   For example, page one might contain one similarly named gateway on another adapter.
+   Stopping there means **incomplete, one row inspected, zero matches so far**. If page two
+   contains one match and ends the scan, report its name and instance ID, backed by two
+   pages and two rows inspected. Count distinct IDs. After exhaustion, zero means none
+   found in scope and multiple matches require a choice.
+3. Call `get_digital_twin_instance_content(digital_twin_instance_id=…, should_include_metadata=true)`
+   with the matched instance ID. For a modeled sample containing `temperatureC=23.5` and
+   `observedAt=2026-04-22T12:00:00Z`, cite both fields. Compare the associated observation
+   times when several readings are present. For a property with service metadata, use its
+   `_metadata.<property>.timeObserved` alongside the property value. A value without a timestamp has unknown observation
+   time. Metadata alone leaves both the latest value and observation time unknown. A twin's
+   last-heard time and the query time cannot date a measurement. If the content read fails,
+   report the failure and retain the gateway association.
+
+For either scan, continue past a nonempty service page with zero matching rows and a next token.
+On a read failure, repeated token, empty service page with a next token, or caller limit with
+pages outstanding, report **incomplete**, the counts and matches so far, and the reason.
 
 ## IoT Resource Lifecycle Guidance
 
@@ -667,7 +698,7 @@ Released under the Universal Permissive License v1.0 as shown at
 
 The opt-in `--shared-http --caller-config /absolute/private/callers.json
 --environment-config /absolute/complete/config.toml --service-identity HASH`
-entry point exposes the existing 72 tools through their normal handlers on
+entry point exposes the existing 73 tools through their normal handlers on
 loopback. Caller files retain private owner/type/mode validation and bearer,
 Host and Origin checks. Ordinary stdio and the previous read-only mode remain
 available. Staging these sources does not replace a running service.
