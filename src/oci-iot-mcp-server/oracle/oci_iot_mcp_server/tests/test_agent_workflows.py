@@ -380,10 +380,9 @@ def test_gateway_topology_check_warns_on_unresolved_topology_warning():
     }
 
 
-def test_get_latest_twin_state_returns_latest_records(monkeypatch):
+@pytest.fixture
+def latest_state_workflows(monkeypatch):
     agent_workflows = load_agent_workflows()
-    if not hasattr(agent_workflows, "get_latest_twin_state_impl"):
-        pytest.fail("agent_workflows should expose get_latest_twin_state_impl")
 
     token = DataApiTokenModel.model_validate(
         {
@@ -405,33 +404,61 @@ def test_get_latest_twin_state_returns_latest_records(monkeypatch):
         ),
         raising=False,
     )
-    monkeypatch.setattr(agent_workflows, "list_snapshot_records", lambda **_: [
-        {"id": "snap-old", "time_created": "2026-03-27T09:00:00Z"},
-        {"id": "snap-new", "time_created": "2026-03-27T10:00:00Z"},
-    ])
-    monkeypatch.setattr(agent_workflows, "list_historized_records", lambda **_: [
-        {"id": "hist-1", "time_created": "2026-03-27T09:58:00Z"}
-    ])
     monkeypatch.setattr(agent_workflows, "list_raw_command_records", lambda **_: [
         {"id": "cmd-1", "time_created": "2026-03-27T09:57:00Z"}
     ])
     monkeypatch.setattr(agent_workflows, "list_rejected_data_records", lambda **_: [
         {"id": "rej-1", "time_received": "2026-03-27T09:40:00Z"}
     ])
+    return agent_workflows
+
+
+def test_get_latest_twin_state_returns_latest_records(monkeypatch, latest_state_workflows):
+    agent_workflows = latest_state_workflows
+    snapshot = {"content_path": "temperature", "value": 21.75, "time_observed": "2026-03-27T09:00:00Z"}
+    monkeypatch.setattr(agent_workflows, "list_snapshot_records", lambda **_: [
+        {"content_path": "pressure", "value": 8, "time_observed": "2026-03-27T10:00:00+02:00"},
+        snapshot,
+    ])
+    historized = {"id": "hist-new", "time_observed": "2026-03-27T09:00:00.123456789Z",
+                  "time_created": "2026-03-27T09:34:00Z"}
+    monkeypatch.setattr(agent_workflows, "list_historized_records", lambda **_: [
+        {"id": "hist-old", "time_observed": "2026-03-27T09:00:00.123456700Z",
+         "time_created": "2026-03-27T10:34:00Z"},
+        historized,
+    ])
 
     payload = agent_workflows.get_latest_twin_state_impl(digital_twin_instance_id="twin-1")
 
     assert payload["twin"]["id"] == "twin-1"
-    assert payload["latest_snapshot"]["id"] == "snap-new"
-    assert payload["latest_historized"]["id"] == "hist-1"
+    assert payload["latest_snapshot"] == snapshot
+    assert payload["latest_historized"] == historized
     assert payload["latest_raw_command"]["id"] == "cmd-1"
     assert payload["latest_rejected_data"]["id"] == "rej-1"
     assert payload["observed_timestamps"] == {
-        "snapshot": "2026-03-27T10:00:00Z",
-        "historized": "2026-03-27T09:58:00Z",
+        "snapshot": snapshot["time_observed"],
+        "historized": historized["time_observed"],
         "raw_command": "2026-03-27T09:57:00Z",
         "rejected_data": "2026-03-27T09:40:00Z",
     }
+
+
+@pytest.mark.parametrize("rows,expected_index,expected_time", [
+    ([], None, None),
+    ([{"value": 0, "time_created": "2026-03-27T09:34:00Z"}], 0, None),
+    ([{"value": 1, "time_observed": "bad"}, {"value": 2}], 0, None),
+    ([{"time_observed": "2026-03-27T12:00:00"}, {"time_observed": "2026-03-27T10:00:00Z"}],
+     1, "2026-03-27T10:00:00Z"),
+    ([{"value": 1, "time_observed": "2026-03-27T11:00:00.10+01:00"},
+      {"value": 2, "time_observed": "2026-03-27T10:00:00.1Z"}], 0, "2026-03-27T11:00:00.10+01:00"),
+])
+def test_get_latest_twin_state_observation_times(monkeypatch, latest_state_workflows, rows, expected_index, expected_time):
+    monkeypatch.setattr(latest_state_workflows, "list_snapshot_records", lambda **_: rows)
+    monkeypatch.setattr(latest_state_workflows, "list_historized_records", lambda **_: rows)
+    payload = latest_state_workflows.get_latest_twin_state_impl(digital_twin_instance_id="twin-1")
+    for source in ("snapshot", "historized"):
+        assert payload[f"latest_{source}"] == (rows[expected_index] if expected_index is not None else None)
+        assert payload["observed_timestamps"][source] == expected_time
 
 
 def test_validate_twin_readiness_reports_warning_when_snapshot_is_missing(monkeypatch):

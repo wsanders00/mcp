@@ -187,7 +187,7 @@ credentials or a live OCI service.
 | list_raw_command_data | Lists raw command data records from the Oracle IoT Data API for a specific IoT domain |
 | get_raw_command_data | Gets a raw command data record by identifier from the Oracle IoT Data API for a specific IoT domain |
 | get_twin_platform_context | Returns the control-plane and domain-context resources that explain how a twin is wired into OCI IoT |
-| get_latest_twin_state | Returns the latest observed snapshot, historized, raw-command, and rejected-data records for a twin |
+| get_latest_twin_state | Summarizes up to 20 records per collection for one twin |
 | validate_twin_readiness | Passively validates whether a twin is reporting snapshot data |
 | list_recent_raw_commands_for_twin | Lists recent raw command records for a digital twin instance |
 | list_recent_rejected_data_for_twin | Lists recent rejected ingest records for a digital twin instance |
@@ -403,8 +403,12 @@ do not assume an upgraded twin can switch to an adapter for an older model.
 
 - `get_twin_platform_context` is the best first call when an agent needs to understand how a twin maps to
   its domain, domain group, adapter, model, gateway topology, and ORDS/Data API context.
-- `get_latest_twin_state` is the best current-state call when an agent needs the newest observed
-  snapshot, historized, raw-command, and rejected-data records without manually querying each collection.
+- `get_latest_twin_state` examines up to 20 returned rows per collection. For snapshot and historized
+  data it selects the newest `time_observed` among those rows and reports the selected record's original
+  timestamp. Equally timed rows retain service order. If no row has a usable observation time, it
+  returns the first available row with a null timestamp. An empty collection returns a null row and time.
+  The raw-command and rejected-data entries use creation time and receipt time, respectively.
+  For current property readings, call `get_digital_twin_instance_content` with `should_include_metadata=true`.
 - `validate_twin_readiness` is the passive health check when an agent needs to confirm selector
   resolution, domain context, ORDS credential presence, token minting, and whether snapshot data is
   actually arriving.

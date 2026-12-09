@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import UTC, datetime
 
 from .control_plane import (
@@ -32,6 +33,34 @@ def _latest_by_field(rows: list[dict], field_name: str) -> dict | None:
     if not rows:
         return None
     return max(rows, key=lambda row: row.get(field_name) or "")
+
+
+_OBSERVATION_TIME = re.compile(
+    r"(\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}:[0-5]\d)",
+    re.ASCII,
+)
+
+
+def _latest_observation(rows: list[dict]) -> tuple[dict | None, str | None]:
+    latest = rows[0] if rows else None
+    latest_key = None
+    observed_at = None
+    for row in rows:
+        value = row.get("time_observed")
+        if not isinstance(value, str) or not (match := _OBSERVATION_TIME.fullmatch(value)):
+            continue
+        seconds, fraction, offset = match.groups()
+        try:
+            instant = datetime.fromisoformat(seconds + offset.upper())
+        except ValueError:
+            continue
+        # Compare whole instants first and keep all fractional digits beyond datetime's microseconds.
+        key = (instant, (fraction or "").rstrip("0"))
+        if latest_key is None or key > latest_key:
+            latest_key = key
+            latest = row
+            observed_at = value
+    return latest, observed_at
 
 
 def resolve_twin_bundle(
@@ -426,8 +455,8 @@ def get_latest_twin_state_impl(
         target_count=20,
     )
 
-    latest_snapshot = _latest_by_field(snapshot_rows, "time_created")
-    latest_historized = _latest_by_field(historized_rows, "time_created")
+    latest_snapshot, snapshot_time = _latest_observation(snapshot_rows)
+    latest_historized, historized_time = _latest_observation(historized_rows)
     latest_raw_command = _latest_by_field(raw_command_rows, "time_created")
     latest_rejected = _latest_by_field(rejected_rows, "time_received")
 
@@ -438,8 +467,8 @@ def get_latest_twin_state_impl(
         "latest_raw_command": latest_raw_command,
         "latest_rejected_data": latest_rejected,
         "observed_timestamps": {
-            "snapshot": latest_snapshot.get("time_created") if latest_snapshot else None,
-            "historized": latest_historized.get("time_created") if latest_historized else None,
+            "snapshot": snapshot_time,
+            "historized": historized_time,
             "raw_command": latest_raw_command.get("time_created") if latest_raw_command else None,
             "rejected_data": latest_rejected.get("time_received") if latest_rejected else None,
         },
