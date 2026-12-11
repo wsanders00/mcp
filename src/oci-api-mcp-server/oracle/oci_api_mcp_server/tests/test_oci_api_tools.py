@@ -5,19 +5,23 @@ https://oss.oracle.com/licenses/upl.
 """
 
 import importlib.metadata
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import runpy
+import shlex
 import subprocess
+import sys
 from unittest.mock import ANY, MagicMock, patch
 
 import click
 import pytest
+from click.testing import CliRunner
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from oci.config import DEFAULT_LOCATION
-from oci_cli import dynamic_loader
+from oci_cli import cli_root, cli_util, dynamic_loader, final_command_processor
 from oci_cli.cli_root import cli as oci_cli
 import oracle.oci_api_mcp_server.server as server
 from oracle.oci_api_mcp_server import __project__
@@ -28,12 +32,19 @@ __version__ = importlib.metadata.version(__project__)
 user_agent_name = __project__.split("oracle.", 1)[1].split("-server", 1)[0]
 USER_AGENT = f"{user_agent_name}/{__version__}"
 OCI_CLI = server._OCI_CLI_BASE_COMMAND[0]
-DENYLIST_GENERATOR = runpy.run_path(
-    str(Path(__file__).parents[5] / "scripts" / "oci-api-denylist-generator.py")
-)
+DENYLIST_GENERATOR_PATH = Path(__file__).parents[5] / "scripts" / "oci-api-denylist-generator.py"
+DENYLIST_GENERATOR = runpy.run_path(str(DENYLIST_GENERATOR_PATH))
 
 
 class TestOCITools:
+    @pytest.fixture
+    def mock_download_process(self):
+        with patch("oracle.oci_api_mcp_server.server.subprocess.Popen") as mock_popen:
+            process = mock_popen.return_value.__enter__.return_value
+            process.stderr = BytesIO()
+            process.wait.return_value = 0
+            yield mock_popen, process
+
     @pytest.fixture(autouse=True)
     def clear_oci_cli_auth(self, monkeypatch):
         for name in (
@@ -217,9 +228,18 @@ class TestOCITools:
             assert "Error: Some error" in result
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("region_override", [None, "us-phoenix-1"])
     @patch("oracle.oci_api_mcp_server.server.subprocess.run")
-    async def test_run_oci_command_success(self, mock_run):
+    async def test_run_oci_command_success(self, mock_run, monkeypatch, tmp_path, region_override):
         command = "compute instance list"
+        config_file = tmp_path / "oci_config"
+        config_file.write_text("[TEST]\nregion=us-ashburn-1\n")
+        monkeypatch.setenv("OCI_CONFIG_FILE", str(config_file))
+        monkeypatch.setenv("OCI_CONFIG_PROFILE", "TEST")
+        if region_override is None:
+            monkeypatch.delenv("OCI_CLI_REGION", raising=False)
+        else:
+            monkeypatch.setenv("OCI_CLI_REGION", region_override)
 
         mock_result = MagicMock()
         mock_result.stdout = '{"key": "value"}'
@@ -236,6 +256,23 @@ class TestOCITools:
                 "error": mock_result.stderr,
                 "returncode": mock_result.returncode,
             }
+
+        mock_run.assert_called_once()
+        assert mock_run.call_args.args[0] == [
+            OCI_CLI,
+            "--cli-rc-file",
+            os.devnull,
+            "--config-file",
+            str(config_file),
+            "--profile",
+            "TEST",
+            "--auth",
+            "api_key",
+            "compute",
+            "instance",
+            "list",
+        ]
+        assert mock_run.call_args.kwargs["env"].get("OCI_CLI_REGION") == region_override
 
     @pytest.mark.asyncio
     @patch("oracle.oci_api_mcp_server.server.subprocess.run")
@@ -549,6 +586,35 @@ class TestOCITools:
             "compute instance list --auth-purpose service-principal",
             "compute instance list --profile OTHER",
             "compute instance list --config-file=/tmp/config",
+            "--region us-phoenix-1 compute instance list",
+            "compute instance list --region=us-phoenix-1",
+            "generative-ai imported-model create-from-objectstorage -- --region us-phoenix-1",
+            "--debug compute instance list",
+            "compute instance list --debug=true",
+            "compute instance list -d",
+            "compute instance list --display-name -daily",
+            "compute instance list -- --display-name -daily -d",
+            "compute instance list -- --display-name -daily --debug",
+            "compute instance list -- --display-name -daily --region us-phoenix-1",
+            "compute instance list -- -c ocid1.compartment.oc1..example --display-name -daily -d",
+            (
+                "compute instance list -- -c ocid1.compartment.oc1..example "
+                "--display-name -daily --region=us-phoenix-1"
+            ),
+            "compute instance list -cocid1.compartment.oc1..example -- --display-name -daily",
+            "compute instance list -- -cocid1.compartment.oc1..example --display-name -daily -d",
+            (
+                "compute instance list -- -cocid1.compartment.oc1..example "
+                "--display-name -daily --region=us-phoenix-1"
+            ),
+            "compute instance list -- --page --display-name -d",
+            "compute instance list -- -- --display-name -daily",
+            "compute instance list --opc-request-id -- --display-name -daily",
+            "compute instance list --opc-request-id -demo -d",
+            "compute instance list --opc-request-id=-demo -d",
+            "-dd compute instance list",
+            "compute -hd instance list",
+            "compute instance -dh list",
             "--cli-rc-file /tmp/other-rc compute instance list",
             "--defaults-file=/tmp/other-rc compute instance list",
             "compute instance list --endpoint https://example.invalid",
@@ -563,6 +629,97 @@ class TestOCITools:
 
         assert result == {"error": "OCI command contains a server-managed global option"}
         mock_run.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "options",
+        [
+            ["--opc-request-id", "-demo"],
+            ["--opc-request-id=-demo"],
+            ["--display-name=-daily"],
+            ["--", "--display-name", "-daily"],
+            ["--", "-c", "ocid1.compartment.oc1..example", "--display-name", "-daily"],
+            ["--", "-cocid1.compartment.oc1..example", "--display-name", "-daily"],
+            [
+                "--output",
+                "json",
+                "--",
+                "--compartment-id",
+                "ocid1.compartment.oc1..example",
+                "--all",
+                "--sort-by=DISPLAYNAME",
+                "--display-name",
+                "-daily",
+            ],
+        ],
+    )
+    @patch("oracle.oci_api_mcp_server.server.subprocess.run")
+    async def test_run_oci_command_accepts_dash_prefixed_option_value(self, mock_run, options):
+        args = ["compute", "instance", "list", *options]
+        command = " ".join(args)
+        mock_run.return_value = MagicMock(stdout="{}", stderr="", returncode=0)
+
+        async with Client(mcp) as client:
+            result = (await client.call_tool("run_oci_command", {"command": command})).data
+
+        assert result == {"command": command, "output": {}, "error": "", "returncode": 0}
+        mock_run.assert_called_once()
+        assert mock_run.call_args.args[0][-len(args):] == args
+
+    @pytest.mark.asyncio
+    @patch("oracle.oci_api_mcp_server.server.subprocess.run")
+    async def test_run_oci_command_keeps_model_import_source_and_api_regions_separate(
+        self, mock_run, monkeypatch
+    ):
+        operator_region = "us-ashburn-1"
+        source_region = "us-phoenix-1"
+        args = [
+            "generative-ai",
+            "imported-model",
+            "create-from-objectstorage",
+            "--from-json",
+            json.dumps(
+                {
+                    "compartmentId": "ocid1.compartment.oc1..example",
+                    "namespace": "example-namespace",
+                    "bucketName": "example-bucket",
+                    "prefixName": "example-model",
+                    "region": source_region,
+                }
+            ),
+        ]
+        monkeypatch.setenv("OCI_CLI_REGION", operator_region)
+        mock_run.return_value = MagicMock(stdout="{}", stderr="", returncode=0)
+
+        async with Client(mcp) as client:
+            result = (await client.call_tool("run_oci_command", {"command": shlex.join(args)})).data
+
+        assert result["returncode"] == 0
+        mock_run.assert_called_once()
+        cli_args = mock_run.call_args.args[0]
+        assert cli_args[-len(args):] == args
+        cli_region = mock_run.call_args.kwargs["env"]["OCI_CLI_REGION"]
+        assert cli_region == operator_region
+
+        # Run the forwarded arguments through the pinned CLI with a fake SDK client.
+        dynamic_loader.load_service("generative-ai")
+        sdk_client = MagicMock()
+        with (
+            patch.dict(os.environ, {"OCI_CLI_REGION": cli_region}, clear=True),
+            # The CLI replaces Click's error formatter during invocation.
+            patch.object(click.UsageError, "show", click.UsageError.show),
+            patch.object(cli_root, "check_key_for_security"),
+            patch.object(cli_util, "build_client", return_value=sdk_client) as build_client,
+            patch.object(cli_util, "render_response"),
+        ):
+            cli_result = CliRunner().invoke(oci_cli, cli_args[1:])
+
+        assert cli_result.exit_code == 0, cli_result.output
+        build_client.assert_called_once()
+        assert build_client.call_args.args[2].obj["region"] == operator_region
+        sdk_client.create_imported_model.assert_called_once()
+        request = sdk_client.create_imported_model.call_args.kwargs["create_imported_model_details"]
+        assert request["dataSource"]["region"] == source_region
 
     @pytest.mark.asyncio
     @patch("oracle.oci_api_mcp_server.server.subprocess.run")
@@ -596,12 +753,12 @@ class TestOCITools:
         "command",
         [
             "raw-request --http-method GET --target-uri https://169.254.169.254",
-            "--debug raw-request --http-method=GET --target-uri=https://example.com",
+            "--raw-output raw-request --http-method=GET --target-uri=https://example.com",
             "--connection-timeout 5 raw-request --http-method GET --target-uri https://example.com",
             "--realm-specific-endpoint raw-request --http-method GET --target-uri https://example.com",
             "--opc-request-id request123 raw-request --http-method GET --target-uri https://example.com",
             "--enable-propagation True raw-request --http-method GET --target-uri https://example.com",
-            "-d raw-request --http-method GET --target-uri https://example.com",
+            "-h raw-request --http-method GET --target-uri https://example.com",
         ],
     )
     @patch("oracle.oci_api_mcp_server.server.subprocess.run")
@@ -614,15 +771,265 @@ class TestOCITools:
         mock_run.assert_not_called()
 
     @pytest.mark.asyncio
-    @patch("oracle.oci_api_mcp_server.server.subprocess.run")
-    async def test_run_oci_command_allows_denylisted_words_in_option_values(self, mock_run):
-        command = "os object get --bucket-name raw-request --name safe --file /tmp/safe"
-        mock_run.return_value = MagicMock(stdout="{}", stderr="", returncode=0)
+    @pytest.mark.parametrize(
+        ("command_path", "object_name", "file_option"),
+        [
+            ("os object get", "example.txt", "--file -"),
+            ("--opc-request-id request123 os object get", "example.txt", "--file=-"),
+            ("os object get", "--file", "--file -"),
+            ("os object get", "--from-json", "--file=-"),
+            ("--opc-client-request-id get os object get", "example.txt", "--file -"),
+        ],
+    )
+    async def test_run_oci_command_downloads_object_to_stdout(
+        self, mock_download_process, command_path, object_name, file_option
+    ):
+        command = f"{command_path} --bucket-name raw-request --name {object_name} {file_option}"
+        mock_popen, process = mock_download_process
+        process.stdout = BytesIO(b"Object text\n")
 
         async with Client(mcp) as client:
             result = (await client.call_tool("run_oci_command", {"command": command})).data
 
+        assert result == {"command": command, "output": "Object text\n", "error": "", "returncode": 0}
+        expected_args = [
+            *shlex.split(command_path), "--no-multipart", "--bucket-name", "raw-request",
+            "--name", object_name, *shlex.split(file_option),
+        ]
+        mock_popen.assert_called_once()
+        assert mock_popen.call_args.args[0][-len(expected_args) :] == expected_args
+
+    @pytest.mark.asyncio
+    async def test_run_oci_command_returns_text_when_json_integer_exceeds_limit(
+        self, mock_download_process
+    ):
+        command = "os object get --bucket-name bucket --name example.txt --file -"
+        output = "8" * (sys.int_info.default_max_str_digits + 1)
+        _, process = mock_download_process
+        process.stdout = BytesIO(output.encode("ascii"))
+
+        previous_limit = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(sys.int_info.default_max_str_digits)
+        try:
+            async with Client(mcp) as client:
+                result = (await client.call_tool("run_oci_command", {"command": command})).data
+        finally:
+            sys.set_int_max_str_digits(previous_limit)
+
+        assert result == {"command": command, "output": output, "error": "", "returncode": 0}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("over_limit", [False, True])
+    async def test_run_oci_command_limits_download_bytes(self, monkeypatch, over_limit):
+        # Two UTF-8 bytes per character make a character limit insufficient.
+        size = 1024 * 1024 + int(over_limit)
+        child = (
+            "import sys; "
+            f"sys.stdout.buffer.write(bytes.fromhex('c3a9') * ({size} // 2) + b'x' * ({size} % 2))"
+        )
+        monkeypatch.setattr(server, "_OCI_CLI_BASE_COMMAND", (sys.executable, "-c", child))
+        command = "os object get --bucket-name bucket --name example.txt --file -"
+        real_popen = subprocess.Popen
+        spawned = []
+
+        def record_child(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            process.kill = MagicMock(wraps=process.kill)
+            spawned.append(process)
+            return process
+
+        monkeypatch.setattr(subprocess, "Popen", record_child)
+
+        async with Client(mcp) as client:
+            result = (await client.call_tool("run_oci_command", {"command": command})).data
+
+        if over_limit:
+            assert set(result) == {"error"}
+            assert "1 MiB" in result["error"]
+            spawned[0].kill.assert_called_once()
+        else:
+            assert result == {
+                "command": command,
+                "output": "\u00e9" * (size // 2),
+                "error": "",
+                "returncode": 0,
+            }
+            spawned[0].kill.assert_not_called()
+        assert len(spawned) == 1
+        assert spawned[0].returncode is not None
+        assert spawned[0].stdout.closed and spawned[0].stderr.closed
+
+    @pytest.mark.asyncio
+    async def test_run_oci_command_decodes_utf8_and_drains_stderr(self, monkeypatch):
+        child = (
+            "import os, sys, threading; "
+            "timeout = threading.Timer(15, os._exit, args=(2,)); timeout.start(); "
+            "sys.stderr.buffer.write(b'd' * (128 * 1024)); sys.stderr.buffer.flush(); "
+            "sys.stdout.buffer.write(bytes.fromhex('636166c3a90a')); timeout.cancel()"
+        )
+        monkeypatch.setattr(server, "_OCI_CLI_BASE_COMMAND", (sys.executable, "-c", child))
+        # Simulate an ASCII subprocess default regardless of the test runner's locale.
+        monkeypatch.setattr(subprocess, "_text_encoding", lambda: "ascii")
+        command = "os object get --bucket-name bucket --name example.txt --file -"
+
+        async with Client(mcp) as client:
+            result = (await client.call_tool("run_oci_command", {"command": command})).data
+
+        assert result["output"] == "caf\u00e9\n"
         assert result["returncode"] == 0
+        assert result["error"].startswith("d")
+        assert result["error"].endswith("[OCI CLI stderr truncated]")
+        assert len(result["error"]) < 128 * 1024
+
+    @pytest.mark.asyncio
+    async def test_run_oci_command_rejects_invalid_utf8_download(self, mock_download_process):
+        mock_popen, process = mock_download_process
+        process.stdout = BytesIO(b"\xff")
+        command = "os object get --bucket-name bucket --name example --file -"
+
+        async with Client(mcp) as client:
+            result = (await client.call_tool("run_oci_command", {"command": command})).data
+
+        assert result == {"error": "Object Storage download output is not valid UTF-8."}
+        mock_popen.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stdout", "output"),
+        [(b"", ""), (b"Partial text \xe2\x82", "Partial text \ufffd")],
+        ids=["empty-stdout", "incomplete-utf8"],
+    )
+    async def test_run_oci_command_preserves_download_cli_failure(
+        self, mock_download_process, stdout, output
+    ):
+        _, process = mock_download_process
+        process.stdout = BytesIO(stdout)
+        process.stderr = BytesIO(b"Object download failed\n")
+        process.wait.return_value = 1
+        command = "os object get --bucket-name bucket --name example --file -"
+
+        async with Client(mcp) as client:
+            result = (await client.call_tool("run_oci_command", {"command": command})).data
+
+        assert result == {
+            "command": command,
+            "output": output,
+            "error": "Object download failed\n",
+            "returncode": 1,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("command_path", "file_option", "destination_name"),
+        [
+            ("os object get", "--file {destination}", "existing"),
+            ("os object get", "--file={destination}", "relative"),
+            ("os object get", "--file {destination}", "symlink"),
+            ("os object get", "--file {destination}", "new"),
+            ("os object get", "--file - --file={destination}", "existing"),
+            ("--opc-request-id=request123 os object get", "--file={destination}", "existing"),
+            ("os object -- get", "--file={destination}", "existing"),
+            ("os object get", "--file", "existing"),
+            ("os object get", "--file - --from-json '{}'", "existing"),
+            ("os object get", "", "existing"),
+        ],
+    )
+    @patch("oracle.oci_api_mcp_server.server.subprocess.run")
+    async def test_run_oci_command_rejects_unsupported_object_file_destination(
+        self, mock_run, mock_download_process, monkeypatch, tmp_path, command_path, file_option,
+        destination_name
+    ):
+        monkeypatch.chdir(tmp_path)
+        existing = tmp_path / "existing file.txt"
+        existing.write_bytes(b"original contents")
+        symlink = tmp_path / "symlink.txt"
+        symlink.symlink_to(existing)
+        new_file = tmp_path / "new.txt"
+        destinations = {
+            "existing": existing,
+            "relative": Path(existing.name),
+            "symlink": symlink,
+            "new": new_file,
+        }
+        file_option = file_option.replace(
+            "{destination}", shlex.quote(str(destinations[destination_name]))
+        )
+        command = f"{command_path} --bucket-name bucket --name example.txt {file_option}".strip()
+
+        async with Client(mcp) as client:
+            result = (await client.call_tool("run_oci_command", {"command": command})).data
+
+        assert set(result) == {"error"}
+        assert "use --file -" in result["error"]
+        mock_run.assert_not_called()
+        mock_download_process[0].assert_not_called()
+        assert existing.read_bytes() == b"original contents"
+        assert symlink.is_symlink()
+        assert not new_file.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("command_path", "options", "error"),
+        [
+            ("bulk-download", "--download-dir {directory}", "bulk-download is not supported"),
+            ("bulk-download", "--dest-dir={directory}", "bulk-download is not supported"),
+            ("sync", "--dest-dir={directory}", "sync supports uploads only"),
+            ("sync", "--from-json '{}'", "sync supports uploads only"),
+        ],
+    )
+    @patch("oracle.oci_api_mcp_server.server.subprocess.run")
+    async def test_run_oci_command_rejects_object_download_directories(
+        self, mock_run, tmp_path, command_path, options, error
+    ):
+        existing = tmp_path / "example.txt"
+        existing.write_bytes(b"original contents")
+        options = options.replace("{directory}", shlex.quote(str(tmp_path)))
+        command = f"os object {command_path} --bucket-name bucket {options}"
+
+        async with Client(mcp) as client:
+            result = (await client.call_tool("run_oci_command", {"command": command})).data
+
+        assert set(result) == {"error"}
+        assert error in result["error"]
+        mock_run.assert_not_called()
+        assert existing.read_bytes() == b"original contents"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("extra_options", ["", " --dry-run"], ids=["sync", "dry-run"])
+    @patch("oracle.oci_api_mcp_server.server.subprocess.run")
+    async def test_run_oci_command_rejects_object_sync_delete(
+        self, mock_run, mock_download_process, extra_options
+    ):
+        command = f"os object sync --bucket-name bucket --src-dir example --delete{extra_options}"
+
+        async with Client(mcp) as client:
+            result = (await client.call_tool("run_oci_command", {"command": command})).data
+
+        assert set(result) == {"error"}
+        assert "--delete" in result["error"]
+        mock_run.assert_not_called()
+        mock_download_process[0].assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            "list",
+            "sync --src-dir example --dry-run --prefix --dest-dir",
+            "sync --src-dir example --dry-run --prefix --delete",
+        ],
+    )
+    @patch("oracle.oci_api_mcp_server.server.subprocess.run")
+    async def test_run_oci_command_preserves_ordinary_object_storage_command(
+        self, mock_run, operation
+    ):
+        command = f"os object {operation} --bucket-name raw-request"
+        mock_run.return_value = MagicMock(stdout='{"data": []}', stderr="", returncode=0)
+
+        async with Client(mcp) as client:
+            result = (await client.call_tool("run_oci_command", {"command": command})).data
+
+        assert result == {"command": command, "output": {"data": []}, "error": "", "returncode": 0}
         mock_run.assert_called_once()
 
     @pytest.mark.asyncio
@@ -656,9 +1063,9 @@ class TestOCITools:
     @pytest.mark.parametrize(
         "command",
         [
-            "-dd compute instance terminate --instance-id ocid1.instance.oc1..example",
-            "compute -dd instance terminate --instance-id ocid1.instance.oc1..example",
-            "compute instance -dd terminate --instance-id ocid1.instance.oc1..example",
+            "-hh compute instance terminate --instance-id ocid1.instance.oc1..example",
+            "compute -hh instance terminate --instance-id ocid1.instance.oc1..example",
+            "compute instance -hh terminate --instance-id ocid1.instance.oc1..example",
         ],
     )
     @patch("oracle.oci_api_mcp_server.server.subprocess.run")
@@ -674,6 +1081,7 @@ class TestOCITools:
         "command",
         [
             "os object bulk-delete --namespace n --bucket-name b --force",
+            "os object bulk-upload",
             "ocvs cluster delete --cluster-id ocid1.cluster.oc1..example --force",
             "generative-ai api-key delete --api-key-id ocid1.generativeaiapikey.oc1..example",
             "budgets budget budget update --budget-id ocid1.budget.oc1..example",
@@ -681,6 +1089,7 @@ class TestOCITools:
                 "mysql db-system controlled-update "
                 "--db-system-id ocid1.mysqldbsystem.oc1..example"
             ),
+            "session export",
             "session terminate",
         ],
     )
@@ -693,6 +1102,33 @@ class TestOCITools:
 
         assert "denied by denylist" in result["error"]
         mock_run.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("oracle.oci_api_mcp_server.server.subprocess.run")
+    async def test_run_oci_command_rejects_bulk_download(self, mock_run, mock_download_process):
+        async with Client(mcp) as client:
+            result = (
+                await client.call_tool("run_oci_command", {"command": "os object bulk-download"})
+            ).data
+
+        assert set(result) == {"error"}
+        assert "bulk-download is not supported" in result["error"]
+        mock_run.assert_not_called()
+        mock_download_process[0].assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("oracle.oci_api_mcp_server.server.subprocess.run")
+    async def test_run_oci_command_allows_session_validate(self, mock_run):
+        mock_run.return_value = MagicMock(stdout="{}", stderr="", returncode=0)
+
+        async with Client(mcp) as client:
+            result = (
+                await client.call_tool("run_oci_command", {"command": "session validate"})
+            ).data
+
+        assert result["returncode"] == 0
+        mock_run.assert_called_once()
+        assert mock_run.call_args.args[0][-2:] == ["session", "validate"]
 
     @pytest.mark.asyncio
     @patch("oracle.oci_api_mcp_server.server.subprocess.run")
@@ -840,10 +1276,30 @@ class TestOCITools:
         assert Denylist._global_flags_without_values == cli_flags
         assert Denylist._global_options_with_values == cli_options_with_values
 
+    def test_instance_list_option_grammar_matches_pinned_cli(self, monkeypatch):
+        dynamic_loader.load_service("compute")
+        compute = oci_cli.commands["compute"]
+        instance_list = compute.commands["instance"].commands["list"]
+
+        # Apply the CLI's startup shortcuts to the lazily loaded command.
+        for param in instance_list.params:
+            monkeypatch.setattr(param, "opts", param.opts.copy())
+        with patch.object(cli_util, "collect_commands", return_value=[instance_list]):
+            final_command_processor.add_shortcuts()
+
+        flags = {option for param in instance_list.params if param.is_flag for option in param.opts}
+        value_options = [param for param in instance_list.params if not param.is_flag]
+
+        assert server._INSTANCE_LIST_FLAGS == flags
+        assert server._INSTANCE_LIST_OPTIONS_WITH_VALUES == {
+            option for param in value_options for option in param.opts
+        }
+        assert all(param.nargs == 1 for param in value_options)
+
     def test_denylist_does_not_scan_option_values_as_command_words(self):
         denylist = Denylist(MagicMock())
 
-        command = "os object get --bucket-name raw-request --name safe --file /tmp/safe"
+        command = "os object get --bucket-name raw-request --name safe --file -"
 
         assert denylist.remove_params_from_command(command) == "os object get"
         assert denylist.isCommandInDenyList(command) is False
@@ -878,6 +1334,7 @@ class TestDenylist:
         "command_path",
         [
             ("os", "object", "bulk-delete"),
+            ("os", "object", "bulk-upload"),
             ("ocvs", "cluster", "delete"),
             ("generative-ai", "api-key", "delete"),
             ("budgets", "budget", "budget", "update"),
@@ -885,6 +1342,7 @@ class TestDenylist:
             ("fn", "function", "update", "archive-function"),
             ("fn", "function", "update", "container-function"),
             ("fn", "function", "update", "pbf-function"),
+            ("session", "export"),
             ("session", "terminate"),
         ],
     )
@@ -909,6 +1367,8 @@ class TestDenylist:
             ("fn function create container-function", False),
             ("db patch get-db-home", False),
             ("fleet-apps-management fleet-apps-management-operations patch get", False),
+            ("data-safe masking-policy upload", False),
+            ("data-catalog glossary export", False),
             ("os object bulk-delete", True),
             ("data-safe alert alerts-update", True),
             ("identity-domains mapped-attribute patch", True),
@@ -933,7 +1393,12 @@ class TestDenylist:
         assert Denylist(MagicMock()).isCommandInDenyList(command)
 
     def test_denylist_generator_preserves_mandatory_commands(self):
-        assert DENYLIST_GENERATOR["get_denied_commands"]([]) == ["fn function update", "raw-request"]
+        assert DENYLIST_GENERATOR["get_denied_commands"]([]) == [
+            "fn function update",
+            "os object bulk-upload",
+            "raw-request",
+            "session export",
+        ]
 
     def test_denylist_generator_does_not_follow_output_symlinks(self, tmp_path):
         target = tmp_path / "target"
@@ -951,18 +1416,14 @@ class TestDenylist:
         assert not output.is_symlink()
 
     def test_packaged_denylist_matches_classified_cli_commands(self):
-        expected = set(
-            DENYLIST_GENERATOR["get_denied_commands"](
-                DENYLIST_GENERATOR["get_canonical_commands"]()
-            )
+        expected = DENYLIST_GENERATOR["get_denied_commands"](
+            DENYLIST_GENERATOR["get_canonical_commands"]()
         )
-        actual = set(Denylist(MagicMock()).denylist)
-        missing = sorted(expected - actual)
-        stale = sorted(actual - expected)
+        packaged = Denylist(MagicMock()).denylist
+        generated = Denylist(MagicMock(), str(DENYLIST_GENERATOR_PATH.with_name("denylist"))).denylist
 
-        assert not missing and not stale, (
-            f"Missing denylist paths: {missing}; stale paths: {stale}"
-        )
+        assert packaged == expected
+        assert generated == packaged
 
 
 class TestServer:
@@ -993,13 +1454,15 @@ class TestServer:
         with pytest.raises(RuntimeError, match="OCI CLI 3.96.0 is required"):
             server._resolve_oci_cli()
 
+    @patch("oracle.oci_api_mcp_server.server.initAuditLogger")
     @patch("oracle.oci_api_mcp_server.server.mcp.run")
     @patch("os.getenv")
-    def test_main_without_host_and_port(self, mock_getenv, mock_mcp_run):
+    def test_main_without_host_and_port(self, mock_getenv, mock_mcp_run, mock_init_audit_logger):
         mock_getenv.return_value = None
 
         server.main()
         mock_mcp_run.assert_called_once_with()
+        mock_init_audit_logger.assert_called_once_with(server.logger)
 
     @patch("os.getenv")
     def test_main_with_host_and_port(self, mock_getenv):

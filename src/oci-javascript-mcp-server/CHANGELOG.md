@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.3.0
+
+### Breaking Changes
+
+- Require Podman 6.1.0 or newer for `run_javascript`. Older releases are
+  rejected before the sandbox creates its network or container.
+
+### Fixed
+
+- Validate Object Storage namespace names before invoking SDK operations so
+  requests use the intended OCI HTTPS endpoint. Operations such as
+  `getNamespace` continue to work without a namespace name.
+
 ## 0.2.0
 
 ### Breaking Changes

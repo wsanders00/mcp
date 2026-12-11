@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+## 3.0.0
+
+### Breaking Changes
+
+- Object Storage downloads through `run_oci_command` require `os object get --file -`
+  with direct options. The tool returns up to 1 MiB of UTF-8 text through its
+  response and reports an error for oversized downloads or invalid UTF-8.
+  Host file destinations, bulk downloads, and sync downloads are unsupported.
+  Local-to-bucket sync requires direct options and rejects `--delete`.
+- Limit native stdio server support to Linux and macOS for private audit logging.
+
+### Security
+
+- Record tool names, command paths, and outcomes in the audit log while omitting
+  options, argument values, profile names, and CLI output.
+- Store active and rotated logs under `~/.oci-api-mcp-server/` by default.
+  Set `OCI_API_MCP_AUDIT_LOG_DIR` to use a different owner-only directory. On
+  macOS, reject ACL entries that grant access to the audit destination.
+- Reject commands containing a NUL character before invoking the OCI CLI and
+  record them as invalid in the audit log.
+- Require a successful acceptance audit write before launching the OCI CLI.
+  Record CLI launch failures without exception text.
+- Block `os object bulk-upload` and `session export` in the OCI API MCP
+  command denylist.
+- Reject caller-supplied region and debug options in `run_oci_command`. Set the region through the configured OCI profile or the server's `OCI_CLI_REGION` environment variable.
+
+### Fixed
+
+- Preserve the OCI CLI exit code and diagnostics when a failed Object Storage
+  download ends partway through a UTF-8 character.
+- Accept dash-prefixed display names after the global option separator in
+  `compute instance list`, including separate and attached values for the
+  `-c` compartment shortcut.
+- Start the OCI API container from its installed virtual-environment entry point without resolving workspace dependencies at runtime.
+
 ## 2.3.0
 
 ### Changed
