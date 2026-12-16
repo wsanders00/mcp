@@ -9,7 +9,7 @@ import logging
 import os
 import time
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Annotated, Any, Optional
 from urllib.parse import urlencode
@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 import httpx
 import oci
 from fastmcp import FastMCP
+from mcp_types import ToolAnnotations
 from oci.exceptions import ConfigFileNotFound, InvalidConfig
 from pydantic import Field, TypeAdapter
 
@@ -36,6 +37,7 @@ from .auth import (
 )
 from .client import get_iot_client, get_shared_clients
 from .control_plane import (
+    build_invoke_raw_command_details as _build_direct_invoke_raw_command_details,
     get_digital_twin_adapter_record,
     get_digital_twin_instance_content_record,
     get_digital_twin_instance_record,
@@ -56,15 +58,23 @@ from .control_plane import (
     list_digital_twin_models_records,
     list_digital_twin_relationships_page_record,
     list_digital_twin_relationships_records,
+    list_iot_domain_groups_page_record,
     list_iot_domain_groups_records,
+    list_iot_domains_page_record,
     list_iot_domains_records,
     list_iot_flow_runtimes_page_record,
+    list_work_request_errors_page_record,
     list_work_request_errors_records,
+    list_work_request_logs_page_record,
     list_work_request_logs_records,
+    list_work_requests_page_record,
     list_work_requests_records,
+    submit_raw_command,
 )
 from .data_plane import (
+    ORDS_API_DATE,
     DataApiTokenError,
+    require_operator_trust,
     build_ords_base_url,
     get_cached_data_api_token,
     get_raw_command_record,
@@ -75,8 +85,8 @@ from .data_plane import (
 )
 from .domain_context import resolve_domain_context_for_tool
 from .endpoint_validation import build_identity_token_url, validate_data_api_url, validate_region, validate_short_id
-from .errors import ambiguity_error, error_result, invalid_input_error, not_found_error
-from .polling import wait_for_raw_command_terminal_state, wait_for_snapshot_update
+from .errors import error_result, invalid_input_error, not_found_error
+from .polling import command_outcome, observation_time_key, wait_for_snapshot_update
 from .resolvers import resolve_twin_for_tool
 from .tool_models import success_result
 
@@ -92,7 +102,18 @@ IOT_DATA_API_TIMEOUT_SECONDS = 30.0
 
 def tool(*, description: str):
     def decorator(func):
-        mcp.tool(description=description)(func)
+        name = func.__name__
+        read_only = name.startswith(("list_", "get_", "derive_", "validate_", "wait_", "health_"))
+        # Issuing a reusable bearer is a separate effect from inspecting a resource.
+        if name == "get_data_api_token":
+            read_only = False
+        hints = ToolAnnotations(
+            read_only_hint=read_only,
+            destructive_hint=not read_only and not name.startswith(("create_", "get_")),
+            idempotent_hint=read_only,
+            open_world_hint=name != "health_check",
+        )
+        mcp.tool(description=description, annotations=hints)(func)
         return func
 
     return decorator
@@ -133,13 +154,30 @@ def _parse_string_list_input(value, field_name: str):
 
 def _response_to_dict(response):
     headers = dict(getattr(response, "headers", {}) or {})
-    request_id = getattr(response, "request_id", None) or headers.get("opc-request-id")
-    return {
-        "status": getattr(response, "status", None),
-        "request_id": request_id,
+    normalized = {k.lower(): v for k, v in headers.items()}
+    status = getattr(response, "status", None)
+    result = {
+        "status": status,
+        "request_id": getattr(response, "request_id", None) or normalized.get("opc-request-id"),
         "headers": headers,
         "data": getattr(response, "data", None),
     }
+    if work_request_id := normalized.get("opc-work-request-id"):
+        result["work_request_id"] = work_request_id
+    if status == 202 or "work_request_id" in result:
+        result["accepted"] = isinstance(status, int) and 200 <= status < 300
+    return result
+
+
+def _provisioning_result(response, model):
+    metadata = _response_to_dict(response)
+    result = model.from_oci_model(response.data).model_dump() if response.data is not None else {}
+    for key in ("status", "request_id", "work_request_id"):
+        if metadata.get(key) is not None:
+            result[key] = metadata[key]
+    if isinstance(metadata["status"], int):
+        result["accepted"] = 200 <= metadata["status"] < 300
+    return result
 
 
 def _result_payload(value):
@@ -150,9 +188,12 @@ def _result_payload(value):
 def _get_identity_client_for_profile(
     profile_name: str,
     auth_type: str | None = None,
-    _selectors: tuple[str | None, ...] | None = None,
+    _selectors: tuple[object, ...] | None = None,
 ):
-    return _create_identity_client_for_profile(profile_name, auth_type)
+    result = _create_identity_client_for_profile(profile_name, auth_type)
+    if _selectors is not None and auth_cache_selectors(profile_name, auth_type) != _selectors:
+        raise RuntimeError("OCI profile changed while creating the Identity client.")
+    return result
 
 
 def _create_identity_client_for_profile(profile_name: str, auth_type: str | None = None):
@@ -178,14 +219,14 @@ def get_identity_client(
         if has_inline_auth_secret():
             return _create_identity_client_for_profile(resolved_profile, resolved_type)
         return _get_identity_client_for_profile(resolved_profile, resolved_type, selectors)
-    except ConfigFileNotFound as exc:
-        logger.error(f"OCI config file not found: {exc}")
+    except ConfigFileNotFound:
+        logger.error("OCI config file not found")
         raise
-    except InvalidConfig as exc:
-        logger.error(f"Invalid OCI configuration: {exc}")
+    except InvalidConfig:
+        logger.error("Invalid OCI configuration")
         raise
-    except Exception as exc:
-        logger.error(f"Error creating Identity client: {exc}")
+    except Exception:
+        logger.error("Error creating Identity client")
         raise
 
 
@@ -232,7 +273,7 @@ def _build_iot_data_api_url(
     validate_region(region)
     base_url = (
         f"https://{iot_domain_group_short_id}.data.iot.{region}.oci.oraclecloud.com"
-        f"/ords/{iot_domain_short_id}"
+        f"/ords/{iot_domain_short_id}/{ORDS_API_DATE}"
     )
     return f"{base_url}{resource_path}"
 
@@ -292,44 +333,31 @@ def _call_iot_data_api(
         if "application/json" in content_type:
             return response.json()
         return response.text
-    except httpx.TimeoutException as exc:
-        logger.error(f"IoT Data API request timed out for {url}: {exc}")
-        return error_result(
-            code="data_plane_timeout",
-            message="IoT Data API request timed out.",
-            retry_hint="Retry the request. If it persists, verify Data API connectivity and region settings.",
-            details={"url": url},
-        )
+    except httpx.TimeoutException:
+        return error_result(code="data_plane_timeout", message="IoT Data API request timed out.")
     except httpx.HTTPStatusError as exc:
         response = exc.response
-        error_body = response.text
-        logger.error(f"IoT Data API request failed for {url}: {response.status_code} {error_body}")
         return error_result(
             code="data_plane_http_error",
             message=f"IoT Data API request failed with status {response.status_code}.",
             retry_hint="Verify the token, domain short IDs, and request parameters, then retry.",
-            details={
-                "url": str(exc.request.url),
-                "status_code": response.status_code,
-                "response_body": error_body,
-            },
+            details={"status_code": response.status_code, "request_id": response.headers.get("opc-request-id")},
         )
-    except httpx.RequestError as exc:
-        request_url = str(exc.request.url) if exc.request is not None else url
-        logger.error(f"IoT Data API request failed for {request_url}: {exc}")
+    except httpx.RequestError:
         return error_result(
             code="data_plane_request_error",
             message="IoT Data API request failed before receiving a response.",
             retry_hint="Verify Data API connectivity, DNS, and TLS settings, then retry.",
-            details={"url": request_url, "reason": str(exc)},
         )
+    except ValueError:
+        return error_result(code="data_plane_error", message="Invalid IoT Data API response.")
 
 
 def _delegate(message: str, func, *args, **kwargs):
     try:
         return func(*args, **kwargs)
-    except Exception as e:
-        logger.error(f"{message}: {e}")
+    except Exception:
+        logger.error(message)
         raise
 
 
@@ -356,30 +384,22 @@ def _limit_error(*, field_name: str, value: int):
     )
 
 
-def _parse_rfc3339(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+def _time_window(since, until):
+    lower, upper = observation_time_key(since), observation_time_key(until)
+    if ((since is not None and lower is None) or (until is not None and upper is None)
+            or (lower and upper and lower > upper)):
+        return error_result(code="invalid_input", message="Supply ordered RFC 3339 bounds for since and until.")
+    return lower, upper
 
 
-def _in_time_window(value: str | None, since: str | None, until: str | None) -> bool:
-    observed = _parse_rfc3339(value)
+def _in_time_window(observed, lower, upper):
     if observed is None:
-        return since is None and until is None
-    if since and observed < _parse_rfc3339(since):
-        return False
-    if until and observed > _parse_rfc3339(until):
-        return False
-    return True
+        return lower is None and upper is None
+    return (lower is None or observed >= lower) and (upper is None or observed <= upper)
 
 
 def _sort_desc(rows: list[dict], field_name: str) -> list[dict]:
-    floor = datetime.min.replace(tzinfo=UTC)
-    return sorted(
-        rows,
-        key=lambda row: _parse_rfc3339(row.get(field_name)) or floor,
-        reverse=True,
-    )
+    return sorted(rows, key=lambda row: observation_time_key(row.get(field_name)) or (), reverse=True)
 
 
 def _resolve_data_plane_access(**selectors):
@@ -387,6 +407,9 @@ def _resolve_data_plane_access(**selectors):
     if _is_error(domain_context):
         return domain_context
 
+    trust = require_operator_trust(domain_context=domain_context, env=os.environ)
+    if _is_error(trust):
+        return trust
     credentials = require_token_credentials(os.environ)
     if _is_error(credentials):
         return credentials
@@ -404,12 +427,11 @@ def _resolve_data_plane_access(**selectors):
             retry_hint=exc.retry_hint,
             details=exc.details,
         )
-    except Exception as exc:
+    except Exception:
         return error_result(
             code="data_plane_error",
             message="Failed to mint an IoT Data API bearer token.",
             retry_hint="Verify the ORDS credentials and domain access, then retry.",
-            details={"reason": str(exc)},
         )
 
     return domain_context, token
@@ -423,8 +445,10 @@ def _resolve_twin_with_data_plane_access(
     iot_domain_display_name: str | None = None,
     domain_short_id: str | None = None,
     compartment_id: str | None = None,
+    for_write: bool = False,
 ):
     twin = resolve_twin_for_tool(
+        for_write=for_write,
         digital_twin_instance_id=digital_twin_instance_id,
         digital_twin_instance_name=digital_twin_instance_name,
         iot_domain_id=iot_domain_id,
@@ -435,7 +459,7 @@ def _resolve_twin_with_data_plane_access(
     if _is_error(twin):
         return twin
 
-    access = _resolve_data_plane_access(digital_twin_instance_id=twin["id"])
+    access = _resolve_data_plane_access(iot_domain_id=twin["iot_domain_id"])
     if _is_error(access):
         return access
 
@@ -475,6 +499,9 @@ def get_raw_command_by_request_id_impl(
     since: str | None = None,
     until: str | None = None,
 ):
+    window = _time_window(since, until)
+    if _is_error(window):
+        return window
     access = _resolve_data_plane_access(
         iot_domain_id=iot_domain_id,
         iot_domain_display_name=iot_domain_display_name,
@@ -493,12 +520,12 @@ def get_raw_command_by_request_id_impl(
             token=token.access_token,
             request_id=request_id,
         )
-    except Exception as exc:
+    except Exception:
         return error_result(
             code="data_plane_error",
             message="Failed to fetch the raw command detail record.",
             retry_hint="Verify the request_id and domain selector, then retry.",
-            details={"request_id": request_id, "reason": str(exc)},
+            details={"request_id": request_id},
         )
 
     if digital_twin_instance_id or digital_twin_instance_name:
@@ -523,81 +550,62 @@ def get_raw_command_by_request_id_impl(
                 },
             )
 
-    try:
-        if not _in_time_window(record.get("time_created"), since, until):
-            return not_found_error(
-                resource_type="raw_command",
-                message="The raw command record did not match the provided time window.",
-                input_payload={
-                    "request_id": request_id,
-                    "since": since,
-                    "until": until,
-                },
-            )
-    except ValueError:
-        return invalid_input_error(
+    observed = observation_time_key(record.get("time_created"))
+    if observed is None and (since or until):
+        return error_result(code="data_plane_error", message="The record lacks a usable creation timestamp.")
+    if not _in_time_window(observed, *window):
+        return not_found_error(
             resource_type="raw_command",
-            message="since and until must be RFC 3339 timestamps when provided.",
-            input_payload={"since": since, "until": until},
-            retry_hint="Retry with RFC 3339 timestamps for since and until.",
+            message="The raw command record did not match the provided time window.",
+            input_payload={"request_id": request_id, "since": since, "until": until},
         )
 
+    if "delivery_status" in record:
+        return {**record, "delivery": command_outcome(record["delivery_status"])}
     return record
 
 
-def list_recent_raw_commands_for_twin_impl(
-    *,
-    digital_twin_instance_id: str | None = None,
-    digital_twin_instance_name: str | None = None,
-    iot_domain_id: str | None = None,
-    iot_domain_display_name: str | None = None,
-    domain_short_id: str | None = None,
-    compartment_id: str | None = None,
-    limit: int = 20,
-    since: str | None = None,
-    until: str | None = None,
-):
-    resolved = _resolve_twin_with_data_plane_access(
-        digital_twin_instance_id=digital_twin_instance_id,
-        digital_twin_instance_name=digital_twin_instance_name,
-        iot_domain_id=iot_domain_id,
-        iot_domain_display_name=iot_domain_display_name,
-        domain_short_id=domain_short_id,
-        compartment_id=compartment_id,
-    )
+def _recent_records(fetch, time_field, *, limit=20, since=None, until=None, **selectors):
+    window = _time_window(since, until)
+    if _is_error(window):
+        return window
+    resolved = _resolve_twin_with_data_plane_access(**selectors)
     if _is_error(resolved):
         return resolved
 
     twin, domain_context, token = resolved
     try:
-        rows = list_raw_command_records(
+        rows = fetch(
             base_url=build_ords_base_url(domain_context),
             token=token.access_token,
             digital_twin_instance_id=twin["id"],
             target_count=500 if since or until else max(limit, 20),
         )
-    except Exception as exc:
+    except Exception:
         return error_result(
-            code="data_plane_error",
-            message="Failed to list recent raw command records.",
+            code="data_plane_error", message="Failed to list recent IoT Data API records.",
             retry_hint="Verify the twin selector and domain access, then retry.",
-            details={"reason": str(exc)},
         )
+    matches = []
+    undated = 0
+    for row in rows:
+        if row.get("digital_twin_instance_id") != twin["id"]:
+            continue
+        observed = observation_time_key(row.get(time_field))
+        if observed is None:
+            undated += 1
+        if _in_time_window(observed, *window):
+            matches.append(row)
+    return {
+        **_as_tool_result(_sort_desc(matches, time_field)[:limit]),
+        "sampled_count": len(rows),
+        "unusable_time_count": undated,
+        "incomplete": bool(getattr(rows, "incomplete", False) or undated or len(matches) > limit),
+    }
 
-    try:
-        return [
-            row
-            for row in rows
-            if row.get("digital_twin_instance_id") == twin["id"]
-            and _in_time_window(row.get("time_created"), since, until)
-        ]
-    except ValueError:
-        return invalid_input_error(
-            resource_type="raw_command",
-            message="since and until must be RFC 3339 timestamps when provided.",
-            input_payload={"since": since, "until": until},
-            retry_hint="Retry with RFC 3339 timestamps for since and until.",
-        )
+
+def list_recent_raw_commands_for_twin_impl(**kwargs):
+    return _recent_records(list_raw_command_records, "time_created", **kwargs)
 
 
 def _candidate_matches_invoke(
@@ -623,10 +631,14 @@ def _candidate_matches_invoke(
         return False
     if response_duration is not None and row.get("response_duration") != response_duration:
         return False
-    created = _parse_rfc3339(row.get("time_created"))
-    if created and created < invoke_started_at - timedelta(seconds=5):
-        return False
-    return True
+    created = observation_time_key(row.get("time_created"))
+    return created is not None and created >= observation_time_key(invoke_started_at.isoformat())
+
+
+_COMMAND_FOLLOW_UP = (
+    "Inspect list_recent_raw_commands_for_twin and use get_raw_command_by_request_id "
+    "with an ORDS record ID. Do not resend automatically."
+)
 
 
 def invoke_raw_command_and_wait_impl(
@@ -644,7 +656,14 @@ def invoke_raw_command_and_wait_impl(
     request_duration: str | None = None,
     response_duration: str | None = None,
     timeout: int = 30,
+    opc_retry_token: str | None = None,
+    request_data_content_type: str | None = None,
 ):
+    if timeout <= 0 or not request_endpoint.strip():
+        return invalid_input_error(
+            resource_type="raw_command", message="Supply a nonempty request_endpoint and a positive timeout.",
+            input_payload={},
+        )
     resolved = _resolve_twin_with_data_plane_access(
         digital_twin_instance_id=digital_twin_instance_id,
         digital_twin_instance_name=digital_twin_instance_name,
@@ -652,145 +671,78 @@ def invoke_raw_command_and_wait_impl(
         iot_domain_display_name=iot_domain_display_name,
         domain_short_id=domain_short_id,
         compartment_id=compartment_id,
+        for_write=True,
     )
     if _is_error(resolved):
         return resolved
 
     twin, domain_context, token = resolved
-    invoke_started_at = datetime.now(UTC)
-    try:
-        invoke_metadata = invoke_raw_command(
-            digital_twin_instance_id=twin["id"],
-            request_endpoint=request_endpoint,
-            request_data_format=request_data_format,
-            request_data=request_data,
-            response_endpoint=response_endpoint,
-            request_duration=request_duration,
-            response_duration=response_duration,
-        )
-        if _is_error(invoke_metadata):
-            return invoke_metadata
-    except ValueError as exc:
-        return invalid_input_error(
-            resource_type="raw_command",
-            message=str(exc),
-            input_payload={
-                "request_data_format": request_data_format,
-                "request_endpoint": request_endpoint,
-            },
-            retry_hint="Retry with valid raw command inputs for the selected format.",
-        )
-    except Exception as exc:
-        return error_result(
-            code="control_plane_error",
-            message="Failed to invoke the raw command on the digital twin instance.",
-            retry_hint="Verify the twin selector and command payload, then retry.",
-            details={"reason": str(exc)},
-        )
-
     base_url = build_ords_base_url(domain_context)
-    deadline = time.monotonic() + timeout
-    last_candidates = []
-    candidate = None
-    while time.monotonic() < deadline:
-        try:
-            rows = list_raw_command_records(
-                base_url=base_url,
-                token=token.access_token,
-                digital_twin_instance_id=twin["id"],
-                target_count=100,
-            )
-        except Exception as exc:
-            return error_result(
-                code="data_plane_error",
-                message="Failed while correlating the raw command against the data-plane feed.",
-                retry_hint="Retry the command or inspect recent raw commands for the twin.",
-                details={"reason": str(exc)},
-            )
+    started = datetime.now(UTC)
+    response = invoke_raw_command(
+        digital_twin_instance_id=twin["id"],
+        request_endpoint=request_endpoint,
+        request_data_format=request_data_format,
+        request_data=request_data,
+        response_endpoint=response_endpoint,
+        request_duration=request_duration,
+        response_duration=response_duration,
+        request_data_content_type=request_data_content_type,
+        opc_retry_token=opc_retry_token,
+    )
+    if _is_error(response):
+        return response
 
+    deadline = time.monotonic() + timeout
+    status = response["status"]
+    accepted = isinstance(status, int) and 200 <= status < 300
+    evidence = {
+        "digital_twin_instance_id": twin["id"],
+        "submission": "accepted" if accepted else "unknown",
+        "status": status,
+        "opc_request_id": response["request_id"],
+        "delivery": "unconfirmed",
+    }
+    if not accepted:
+        return error_result(code="control_plane_error", message="Command acceptance could not be verified.",
+                            retry_hint=_COMMAND_FOLLOW_UP, details=evidence)
+
+    # The SDK returns no record ID. One bounded sample is useful for inspection,
+    # but matching fields cannot establish which request produced a record.
+    try:
+        rows = list_raw_command_records(
+            base_url=base_url, token=token.access_token, digital_twin_instance_id=twin["id"],
+            target_count=100, deadline=deadline,
+        )
+        if time.monotonic() >= deadline:
+            raise TimeoutError
         candidates = [
-            row
+            {"id": row["id"], "time_created": row["time_created"]}
             for row in rows
-            if _candidate_matches_invoke(
-                row=row,
-                twin_id=twin["id"],
-                request_endpoint=request_endpoint,
-                request_data_format=request_data_format,
-                response_endpoint=response_endpoint,
-                request_duration=request_duration,
-                response_duration=response_duration,
-                invoke_started_at=invoke_started_at,
+            if row.get("id") and _candidate_matches_invoke(
+                row=row, twin_id=twin["id"], request_endpoint=request_endpoint,
+                request_data_format=request_data_format, response_endpoint=response_endpoint,
+                request_duration=request_duration, response_duration=response_duration,
+                invoke_started_at=started,
             )
         ]
-        last_candidates = candidates
-        if len(candidates) == 1:
-            candidate = candidates[0]
-            break
-        if len(candidates) > 1 and time.monotonic() + 2 >= deadline:
-            return ambiguity_error(
-                resource_type="raw_command",
-                message="Multiple raw command records matched the invoke request.",
-                input_payload={
-                    "digital_twin_instance_id": twin["id"],
-                    "request_endpoint": request_endpoint,
-                    "request_data_format": request_data_format,
-                    "response_endpoint": response_endpoint,
-                },
-                candidates=[
-                    {
-                        "id": row.get("id"),
-                        "time_created": row.get("time_created"),
-                        "request_endpoint": row.get("request_endpoint"),
-                    }
-                    for row in candidates
-                ],
-            )
-        time.sleep(2)
+    except (TimeoutError, httpx.TimeoutException):
+        return error_result(code="timeout", message="Command accepted. The search timed out.",
+                            retry_hint=_COMMAND_FOLLOW_UP, details={**evidence, "timed_out": True})
+    except Exception:
+        return error_result(code="data_plane_error", message="Command accepted. The ORDS search failed.",
+                            retry_hint=_COMMAND_FOLLOW_UP, details=evidence)
 
-    if candidate is None:
-        if last_candidates:
-            return ambiguity_error(
-                resource_type="raw_command",
-                message="Multiple raw command records matched the invoke request.",
-                input_payload={
-                    "digital_twin_instance_id": twin["id"],
-                    "request_endpoint": request_endpoint,
-                    "request_data_format": request_data_format,
-                    "response_endpoint": response_endpoint,
-                },
-                candidates=[
-                    {
-                        "id": row.get("id"),
-                        "time_created": row.get("time_created"),
-                        "request_endpoint": row.get("request_endpoint"),
-                    }
-                    for row in last_candidates
-                ],
-            )
-        return error_result(
-            code="timeout",
-            message="Timed out waiting for a correlated raw command record.",
-            retry_hint="Retry with a larger timeout or inspect recent raw commands for the twin.",
-            details={"digital_twin_instance_id": twin["id"]},
-        )
-
-    remaining = max(0, int(deadline - time.monotonic()))
-    terminal = wait_for_raw_command_terminal_state(
-        fetch_detail=lambda record_id: get_raw_command_record(
-            base_url=base_url,
-            token=token.access_token,
-            request_id=record_id,
-        ),
-        record_id=candidate["id"],
-        timeout_seconds=remaining,
-        sleep=time.sleep,
-        monotonic=time.monotonic,
-    )
+    record_id = candidates[0]["id"] if len(candidates) == 1 else None
     return {
-        **invoke_metadata,
-        "request_id": candidate["id"],
-        "timed_out": terminal["timed_out"],
-        "raw_command": terminal["raw_command"],
+        **evidence,
+        "request_id": record_id,  # Legacy alias for the candidate ORDS ID only.
+        "ords_record_id": record_id,
+        "candidates": candidates,
+        "sampled_count": len(rows),
+        "incomplete": getattr(rows, "incomplete", False),
+        "timed_out": False,
+        "follow_up": _COMMAND_FOLLOW_UP,
     }
 
 
@@ -806,6 +758,12 @@ def wait_for_twin_update_impl(
     since: str,
     timeout: int = 30,
 ):
+    if timeout <= 0 or observation_time_key(since) is None:
+        return invalid_input_error(
+            resource_type="snapshot_data",
+            message="Supply an RFC 3339 timestamp for since and a positive timeout.",
+            input_payload={},
+        )
     resolved = _resolve_twin_with_data_plane_access(
         digital_twin_instance_id=digital_twin_instance_id,
         digital_twin_instance_name=digital_twin_instance_name,
@@ -820,94 +778,43 @@ def wait_for_twin_update_impl(
     twin, domain_context, token = resolved
     base_url = build_ords_base_url(domain_context)
 
-    def fetch_rows():
+    sample = {"sampled_count": 0, "incomplete": False}
+
+    def fetch_rows(deadline):
         rows = list_snapshot_records(
+            deadline=deadline,
             base_url=base_url,
             token=token.access_token,
             digital_twin_instance_id=twin["id"],
             target_count=500,
         )
+        sample["sampled_count"] = len(rows)
+        sample["incomplete"] |= getattr(rows, "incomplete", False)
         if content_path:
             return [row for row in rows if row.get("content_path") == content_path]
         return rows
 
     try:
-        return wait_for_snapshot_update(
+        result = wait_for_snapshot_update(
             fetch_rows=fetch_rows,
             since=since,
             timeout_seconds=timeout,
             sleep=time.sleep,
             monotonic=time.monotonic,
         )
-    except ValueError:
-        return invalid_input_error(
-            resource_type="snapshot_data",
-            message="since must be an RFC 3339 timestamp.",
-            input_payload={"since": since},
-            retry_hint="Retry with since set to an RFC 3339 timestamp.",
-        )
-    except Exception as exc:
+    except (TimeoutError, httpx.TimeoutException):
+        return {"timed_out": True, **sample, "incomplete": True}
+    except Exception:
         return error_result(
             code="data_plane_error",
             message="Failed while waiting for a twin snapshot update.",
             retry_hint="Verify the twin selector and data-plane access, then retry.",
-            details={"reason": str(exc)},
         )
+    return {**result, **sample} if result.get("timed_out") else result
 
 
-def list_recent_rejected_data_for_twin_impl(
-    *,
-    digital_twin_instance_id: str | None = None,
-    digital_twin_instance_name: str | None = None,
-    iot_domain_id: str | None = None,
-    iot_domain_display_name: str | None = None,
-    domain_short_id: str | None = None,
-    compartment_id: str | None = None,
-    limit: int = 20,
-    since: str | None = None,
-    until: str | None = None,
-):
-    resolved = _resolve_twin_with_data_plane_access(
-        digital_twin_instance_id=digital_twin_instance_id,
-        digital_twin_instance_name=digital_twin_instance_name,
-        iot_domain_id=iot_domain_id,
-        iot_domain_display_name=iot_domain_display_name,
-        domain_short_id=domain_short_id,
-        compartment_id=compartment_id,
-    )
-    if _is_error(resolved):
-        return resolved
-
-    twin, domain_context, token = resolved
-    try:
-        rows = list_rejected_data_records(
-            base_url=build_ords_base_url(domain_context),
-            token=token.access_token,
-            digital_twin_instance_id=twin["id"],
-            target_count=500 if since or until else max(limit, 20),
-        )
-    except Exception as exc:
-        return error_result(
-            code="data_plane_error",
-            message="Failed to list recent rejected ingest records.",
-            retry_hint="Verify the twin selector and data-plane access, then retry.",
-            details={"reason": str(exc)},
-        )
-
-    try:
-        return [
-            row
-            for row in rows
-            if row.get("digital_twin_instance_id") == twin["id"]
-            and _in_time_window(row.get("time_received"), since, until)
-        ]
-    except ValueError:
-        return invalid_input_error(
-            resource_type="rejected_data",
-            message="since and until must be RFC 3339 timestamps when provided.",
-            input_payload={"since": since, "until": until},
-            retry_hint="Retry with RFC 3339 timestamps for since and until.",
-        )
+def list_recent_rejected_data_for_twin_impl(**kwargs):
+    return _recent_records(list_rejected_data_records, "time_received", **kwargs)
 
 
 @tool(
@@ -963,8 +870,8 @@ def get_digital_twin_instance_content(
         if opc_request_id is not None:
             kwargs["opc_request_id"] = opc_request_id
         return get_iot_client().get_digital_twin_instance_content(**kwargs).data
-    except Exception as e:
-        logger.error(f"Error getting digital twin instance content {digital_twin_instance_id}: {e}")
+    except Exception:
+        logger.error(f"Error getting digital twin instance content {digital_twin_instance_id}")
         raise
 
 @tool(
@@ -1456,11 +1363,12 @@ def list_iot_domain_groups(
     sort_order: Annotated[Optional[str], "Sort order"] = None,
     sort_by: Annotated[Optional[str], "Sort field"] = None,
     opc_request_id: Annotated[Optional[str], "A unique Oracle-assigned identifier for the request"] = None,
+    include_page_info: Annotated[bool, "Return items and opc_next_page together"] = False,
 ):
     return _result_payload(
         _delegate(
             f"Error listing IoT domain groups for compartment {compartment_id}",
-            list_iot_domain_groups_records,
+            list_iot_domain_groups_page_record if include_page_info else list_iot_domain_groups_records,
             compartment_id=compartment_id,
             id=id,
             display_name=display_name,
@@ -1488,11 +1396,12 @@ def list_iot_domains(
     sort_order: Annotated[Optional[str], "Sort order"] = None,
     sort_by: Annotated[Optional[str], "Sort field"] = None,
     opc_request_id: Annotated[Optional[str], "A unique Oracle-assigned identifier for the request"] = None,
+    include_page_info: Annotated[bool, "Return items and opc_next_page together"] = False,
 ):
     return _result_payload(
         _delegate(
             f"Error listing IoT domains for compartment {compartment_id}",
-            list_iot_domains_records,
+            list_iot_domains_page_record if include_page_info else list_iot_domains_records,
             compartment_id=compartment_id,
             id=id,
             iot_domain_group_id=iot_domain_group_id,
@@ -1510,8 +1419,17 @@ def list_iot_domains(
     description="Lists errors for a specific work request."
 )
 def list_work_request_errors(
-    work_request_id: Annotated[str, "The work request identifier"]
+    work_request_id: Annotated[str, "The work request identifier"],
+    page: Annotated[str | None, "Continuation token from the previous page"] = None,
+    limit: Annotated[int | None, "Maximum rows per page"] = None,
+    opc_request_id: Annotated[str | None, "OCI request identifier"] = None,
+    include_page_info: Annotated[bool, "Return items and opc_next_page together"] = False,
 ):
+    if include_page_info or page is not None or limit is not None or opc_request_id is not None:
+        result = list_work_request_errors_page_record(
+            work_request_id=work_request_id, page=page, limit=limit, opc_request_id=opc_request_id,
+        )
+        return _result_payload(result if include_page_info else result["items"])
     return _result_payload(
         _delegate(
             f"Error listing work request errors for {work_request_id}",
@@ -1524,8 +1442,17 @@ def list_work_request_errors(
     description="Lists logs for a specific work request."
 )
 def list_work_request_logs(
-    work_request_id: Annotated[str, "The work request identifier"]
+    work_request_id: Annotated[str, "The work request identifier"],
+    page: Annotated[str | None, "Continuation token from the previous page"] = None,
+    limit: Annotated[int | None, "Maximum rows per page"] = None,
+    opc_request_id: Annotated[str | None, "OCI request identifier"] = None,
+    include_page_info: Annotated[bool, "Return items and opc_next_page together"] = False,
 ):
+    if include_page_info or page is not None or limit is not None or opc_request_id is not None:
+        result = list_work_request_logs_page_record(
+            work_request_id=work_request_id, page=page, limit=limit, opc_request_id=opc_request_id,
+        )
+        return _result_payload(result if include_page_info else result["items"])
     return _result_payload(
         _delegate(
             f"Error listing work request logs for {work_request_id}",
@@ -1547,11 +1474,12 @@ def list_work_requests(
     sort_order: Annotated[Optional[str], "Sort order"] = None,
     sort_by: Annotated[Optional[str], "Sort field"] = None,
     opc_request_id: Annotated[Optional[str], "A unique Oracle-assigned identifier for the request"] = None,
+    include_page_info: Annotated[bool, "Return items and opc_next_page together"] = False,
 ):
     return _result_payload(
         _delegate(
             f"Error listing work requests for compartment {compartment_id}",
-            list_work_requests_records,
+            list_work_requests_page_record if include_page_info else list_work_requests_records,
             compartment_id=compartment_id,
             id=id,
             status=status,
@@ -1608,8 +1536,8 @@ def create_digital_twin_model(
         from .models import DigitalTwinModelModel
 
         return DigitalTwinModelModel.from_oci_model(digital_twin_model.data).model_dump()
-    except Exception as e:
-        logger.error(f"Error creating digital twin model in domain {iot_domain_id}: {e}")
+    except Exception:
+        logger.error(f"Error creating digital twin model in domain {iot_domain_id}")
         raise
 
 
@@ -1671,8 +1599,8 @@ def create_digital_twin_adapter(
         from .models import DigitalTwinAdapterModel
 
         return DigitalTwinAdapterModel.from_oci_model(digital_twin_adapter.data).model_dump()
-    except Exception as e:
-        logger.error(f"Error creating digital twin adapter in domain {iot_domain_id}: {e}")
+    except Exception:
+        logger.error(f"Error creating digital twin adapter in domain {iot_domain_id}")
         raise
 
 
@@ -1742,8 +1670,8 @@ def create_digital_twin_instance(
         from .models import DigitalTwinInstanceModel
 
         return DigitalTwinInstanceModel.from_oci_model(digital_twin_instance.data).model_dump()
-    except Exception as e:
-        logger.error(f"Error creating digital twin instance in domain {iot_domain_id}: {e}")
+    except Exception:
+        logger.error(f"Error creating digital twin instance in domain {iot_domain_id}")
         raise
 
 
@@ -1797,8 +1725,8 @@ def create_digital_twin_relationship(
         from .models import DigitalTwinRelationshipModel
 
         return DigitalTwinRelationshipModel.from_oci_model(digital_twin_relationship.data).model_dump()
-    except Exception as e:
-        logger.error(f"Error creating digital twin relationship in domain {iot_domain_id}: {e}")
+    except Exception:
+        logger.error(f"Error creating digital twin relationship in domain {iot_domain_id}")
         raise
 
 
@@ -1824,8 +1752,8 @@ def delete_digital_twin_adapter(
             kwargs["opc_request_id"] = opc_request_id
         response = get_iot_client().delete_digital_twin_adapter(**kwargs)
         return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error deleting digital twin adapter {digital_twin_adapter_id}: {e}")
+    except Exception:
+        logger.error(f"Error deleting digital twin adapter {digital_twin_adapter_id}")
         raise
 
 
@@ -1851,8 +1779,8 @@ def delete_digital_twin_instance(
             kwargs["opc_request_id"] = opc_request_id
         response = get_iot_client().delete_digital_twin_instance(**kwargs)
         return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error deleting digital twin instance {digital_twin_instance_id}: {e}")
+    except Exception:
+        logger.error(f"Error deleting digital twin instance {digital_twin_instance_id}")
         raise
 
 
@@ -1878,8 +1806,8 @@ def delete_digital_twin_model(
             kwargs["opc_request_id"] = opc_request_id
         response = get_iot_client().delete_digital_twin_model(**kwargs)
         return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error deleting digital twin model {digital_twin_model_id}: {e}")
+    except Exception:
+        logger.error(f"Error deleting digital twin model {digital_twin_model_id}")
         raise
 
 
@@ -1905,46 +1833,9 @@ def delete_digital_twin_relationship(
             kwargs["opc_request_id"] = opc_request_id
         response = get_iot_client().delete_digital_twin_relationship(**kwargs)
         return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error deleting digital twin relationship {digital_twin_relationship_id}: {e}")
+    except Exception:
+        logger.error(f"Error deleting digital twin relationship {digital_twin_relationship_id}")
         raise
-
-
-def _build_direct_invoke_raw_command_details(
-    *,
-    request_data_format: str,
-    request_endpoint: str,
-    response_endpoint: Optional[str] = None,
-    request_duration: Optional[str] = None,
-    response_duration: Optional[str] = None,
-    request_data_content_type: Optional[str] = None,
-    request_data: Optional[dict[str, Any] | str] = None,
-):
-    normalized_format = request_data_format.upper()
-    common_kwargs = {
-        "request_duration": request_duration,
-        "response_duration": response_duration,
-        "request_endpoint": request_endpoint,
-        "response_endpoint": response_endpoint,
-        "request_data_content_type": request_data_content_type,
-    }
-
-    if normalized_format == "JSON":
-        return oci.iot.models.InvokeRawJsonCommandDetails(
-            request_data=_parse_json_input(request_data, "request_data"),
-            **common_kwargs,
-        )
-    if normalized_format == "TEXT":
-        return oci.iot.models.InvokeRawTextCommandDetails(
-            request_data=request_data,
-            **common_kwargs,
-        )
-    if normalized_format == "BINARY":
-        return oci.iot.models.InvokeRawBinaryCommandDetails(
-            request_data=request_data,
-            **common_kwargs,
-        )
-    raise ValueError("request_data_format must be one of: JSON, TEXT, BINARY")
 
 
 @tool(
@@ -1999,8 +1890,8 @@ def update_digital_twin_adapter(
         from .models import DigitalTwinAdapterModel
 
         return DigitalTwinAdapterModel.from_oci_model(digital_twin_adapter.data).model_dump()
-    except Exception as e:
-        logger.error(f"Error updating digital twin adapter {digital_twin_adapter_id}: {e}")
+    except Exception:
+        logger.error(f"Error updating digital twin adapter {digital_twin_adapter_id}")
         raise
 
 
@@ -2080,8 +1971,8 @@ def update_digital_twin_instance(
         from .models import DigitalTwinInstanceModel
 
         return DigitalTwinInstanceModel.from_oci_model(digital_twin_instance.data).model_dump()
-    except Exception as e:
-        logger.error(f"Error updating digital twin instance {digital_twin_instance_id}: {e}")
+    except Exception:
+        logger.error(f"Error updating digital twin instance {digital_twin_instance_id}")
         raise
 
 
@@ -2127,8 +2018,8 @@ def update_digital_twin_model(
         from .models import DigitalTwinModelModel
 
         return DigitalTwinModelModel.from_oci_model(digital_twin_model.data).model_dump()
-    except Exception as e:
-        logger.error(f"Error updating digital twin model {digital_twin_model_id}: {e}")
+    except Exception:
+        logger.error(f"Error updating digital twin model {digital_twin_model_id}")
         raise
 
 
@@ -2182,8 +2073,8 @@ def update_digital_twin_relationship(
         from .models import DigitalTwinRelationshipModel
 
         return DigitalTwinRelationshipModel.from_oci_model(digital_twin_relationship.data).model_dump()
-    except Exception as e:
-        logger.error(f"Error updating digital twin relationship {digital_twin_relationship_id}: {e}")
+    except Exception:
+        logger.error(f"Error updating digital twin relationship {digital_twin_relationship_id}")
         raise
 
 
@@ -2222,9 +2113,9 @@ def create_iot_domain(
         iot_domain = get_iot_client().create_iot_domain(**kwargs)
         from .models import IoTDomainModel
 
-        return IoTDomainModel.from_oci_model(iot_domain.data).model_dump()
-    except Exception as e:
-        logger.error(f"Error creating IoT domain in group {iot_domain_group_id}: {e}")
+        return _provisioning_result(iot_domain, IoTDomainModel)
+    except Exception:
+        logger.error(f"Error creating IoT domain in group {iot_domain_group_id}")
         raise
 
 
@@ -2270,9 +2161,9 @@ def create_iot_domain_group(
         iot_domain_group = get_iot_client().create_iot_domain_group(**kwargs)
         from .models import IoTDomainGroupModel
 
-        return IoTDomainGroupModel.from_oci_model(iot_domain_group.data).model_dump()
-    except Exception as e:
-        logger.error(f"Error creating IoT domain group in compartment {compartment_id}: {e}")
+        return _provisioning_result(iot_domain_group, IoTDomainGroupModel)
+    except Exception:
+        logger.error(f"Error creating IoT domain group in compartment {compartment_id}")
         raise
 
 
@@ -2310,8 +2201,8 @@ def change_iot_domain_compartment(
 
         response = get_iot_client().change_iot_domain_compartment(**kwargs)
         return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error changing IoT domain compartment for {iot_domain_id}: {e}")
+    except Exception:
+        logger.error(f"Error changing IoT domain compartment for {iot_domain_id}")
         raise
 
 
@@ -2358,8 +2249,8 @@ def change_iot_domain_data_retention_period(
 
         response = get_iot_client().change_iot_domain_data_retention_period(**kwargs)
         return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error changing data retention period for IoT domain {iot_domain_id}: {e}")
+    except Exception:
+        logger.error(f"Error changing data retention period for IoT domain {iot_domain_id}")
         raise
 
 
@@ -2399,8 +2290,8 @@ def change_iot_domain_group_compartment(
 
         response = get_iot_client().change_iot_domain_group_compartment(**kwargs)
         return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error changing IoT domain group compartment for {iot_domain_group_id}: {e}")
+    except Exception:
+        logger.error(f"Error changing IoT domain group compartment for {iot_domain_group_id}")
         raise
 
 
@@ -2435,8 +2326,10 @@ def configure_iot_domain_data_access(
     try:
         normalized_type = type.upper()
         if normalized_type == "DIRECT":
+            if db_allow_listed_identity_group_names is None:
+                raise ValueError("DIRECT requires db_allow_listed_identity_group_names.")
             configure_iot_domain_data_access_details = oci.iot.models.DirectDataAccessDetails(
-                db_allow_listed_identity_group_names=_parse_json_input(
+                db_allow_listed_identity_group_names=_parse_string_list_input(
                     db_allow_listed_identity_group_names,
                     "db_allow_listed_identity_group_names",
                 ),
@@ -2447,6 +2340,8 @@ def configure_iot_domain_data_access(
                 db_allowed_identity_domain_host=db_allowed_identity_domain_host,
             )
         elif normalized_type == "APEX":
+            if not db_workspace_admin_initial_password or not db_workspace_admin_initial_password.strip():
+                raise ValueError("APEX requires db_workspace_admin_initial_password.")
             configure_iot_domain_data_access_details = oci.iot.models.ApexDataAccessDetails(
                 db_workspace_admin_initial_password=db_workspace_admin_initial_password,
             )
@@ -2464,10 +2359,19 @@ def configure_iot_domain_data_access(
         if opc_retry_token is not None:
             kwargs["opc_retry_token"] = opc_retry_token
 
-        response = get_iot_client().configure_iot_domain_data_access(**kwargs)
-        return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error configuring IoT domain data access for {iot_domain_id}: {e}")
+        try:
+            response = get_iot_client().configure_iot_domain_data_access(**kwargs)
+        except Exception as exc:
+            return error_result(
+                code="control_plane_error", message="IoT data access configuration failed.",
+                details={"status": getattr(exc, "status", None), "request_id": getattr(exc, "request_id", None)},
+            )
+        result = _response_to_dict(response)
+        # The SDK operation has no response body. Never echo an APEX setup password.
+        result["data"] = None
+        return result
+    except Exception:
+        logger.error(f"Error configuring IoT domain data access for {iot_domain_id}")
         raise
 
 
@@ -2490,7 +2394,7 @@ def configure_iot_domain_group_data_access(
     try:
         configure_iot_domain_group_data_access_details = (
             oci.iot.models.ConfigureIotDomainGroupDataAccessDetails(
-                db_allow_listed_vcn_ids=_parse_json_input(
+                db_allow_listed_vcn_ids=_parse_string_list_input(
                     db_allow_listed_vcn_ids,
                     "db_allow_listed_vcn_ids",
                 ),
@@ -2510,8 +2414,8 @@ def configure_iot_domain_group_data_access(
 
         response = get_iot_client().configure_iot_domain_group_data_access(**kwargs)
         return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error configuring IoT domain group data access for {iot_domain_group_id}: {e}")
+    except Exception:
+        logger.error(f"Error configuring IoT domain group data access for {iot_domain_group_id}")
         raise
 
 
@@ -2555,8 +2459,8 @@ def update_iot_domain(
 
         response = get_iot_client().update_iot_domain(**kwargs)
         return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error updating IoT domain {iot_domain_id}: {e}")
+    except Exception:
+        logger.error(f"Error updating IoT domain {iot_domain_id}")
         raise
 
 
@@ -2603,8 +2507,8 @@ def update_iot_domain_group(
 
         response = get_iot_client().update_iot_domain_group(**kwargs)
         return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error updating IoT domain group {iot_domain_group_id}: {e}")
+    except Exception:
+        logger.error(f"Error updating IoT domain group {iot_domain_group_id}")
         raise
 
 
@@ -2634,8 +2538,8 @@ def delete_iot_domain(
 
         response = get_iot_client().delete_iot_domain(**kwargs)
         return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error deleting IoT domain {iot_domain_id}: {e}")
+    except Exception:
+        logger.error(f"Error deleting IoT domain {iot_domain_id}")
         raise
 
 
@@ -2662,8 +2566,8 @@ def delete_iot_domain_group(
 
         response = get_iot_client().delete_iot_domain_group(**kwargs)
         return _response_to_dict(response)
-    except Exception as e:
-        logger.error(f"Error deleting IoT domain group {iot_domain_group_id}: {e}")
+    except Exception:
+        logger.error(f"Error deleting IoT domain group {iot_domain_group_id}")
         raise
 
 
@@ -2695,7 +2599,7 @@ def invoke_raw_command(
     opc_request_id: Annotated[Optional[str], "A unique Oracle-assigned identifier for the request"] = None,
 ):
     try:
-        invoke_raw_command_details = _build_direct_invoke_raw_command_details(
+        details = _build_direct_invoke_raw_command_details(
             request_data_format=request_data_format,
             request_endpoint=request_endpoint,
             response_endpoint=response_endpoint,
@@ -2704,32 +2608,33 @@ def invoke_raw_command(
             request_data_content_type=request_data_content_type,
             request_data=request_data,
         )
-
-        kwargs = {
-            "digital_twin_instance_id": digital_twin_instance_id,
-            "invoke_raw_command_details": invoke_raw_command_details,
-        }
-        if opc_retry_token is not None:
-            kwargs["opc_retry_token"] = opc_retry_token
-        if opc_request_id is not None:
-            kwargs["opc_request_id"] = opc_request_id
-
-        response = get_iot_client().invoke_raw_command(**kwargs)
-        return _response_to_dict(response)
     except ValueError as exc:
-        return invalid_input_error(
-            resource_type="raw_command",
-            message=str(exc),
-            input_payload={
-                "digital_twin_instance_id": digital_twin_instance_id,
-                "request_endpoint": request_endpoint,
-                "request_data_format": request_data_format,
-            },
-            retry_hint="Retry with valid raw command inputs for the selected format.",
+        return invalid_input_error(resource_type="raw_command", message=str(exc), input_payload={})
+
+    kwargs = {}
+    if opc_retry_token is not None:
+        kwargs["opc_retry_token"] = opc_retry_token
+    if opc_request_id is not None:
+        kwargs["opc_request_id"] = opc_request_id
+    try:
+        response = submit_raw_command(
+            digital_twin_instance_id=digital_twin_instance_id,
+            invoke_raw_command_details=details,
+            **kwargs,
         )
-    except Exception as e:
-        logger.error(f"Error invoking raw command for digital twin instance {digital_twin_instance_id}: {e}")
-        raise
+        return _response_to_dict(response)
+    except Exception as exc:
+        return error_result(
+            code="control_plane_error",
+            message="Command submission could not be verified.",
+            retry_hint=_COMMAND_FOLLOW_UP,
+            details={
+                "submission": "unknown",
+                "digital_twin_instance_id": digital_twin_instance_id,
+                "opc_request_id": getattr(exc, "request_id", None) or opc_request_id,
+                "status": getattr(exc, "status", None),
+            },
+        )
 
 
 @tool(
@@ -2738,39 +2643,40 @@ def invoke_raw_command(
 def list_compartments(
     include_root: Annotated[bool, "Include the root tenancy compartment"] = True
 ):
-    try:
-        identity_client, tenancy_id = get_identity_client()
-        from .models import CompartmentModel
+    from .models import CompartmentModel
 
-        compartments = []
+    identity_client, tenancy_id = get_identity_client()
+    compartments = {}
+    warnings = []
+    if include_root:
+        try:
+            root = identity_client.get_compartment(compartment_id=tenancy_id).data
+            compartments[root.id] = root
+        except Exception:
+            warnings.append("The root tenancy compartment was unavailable.")
 
-        if include_root:
-            try:
-                root_compartment = identity_client.get_compartment(compartment_id=tenancy_id).data
-                compartments.append(root_compartment)
-            except Exception as root_error:
-                logger.warning(f"Unable to load root tenancy compartment {tenancy_id}: {root_error}")
+    kwargs = {"compartment_id": tenancy_id, "compartment_id_in_subtree": True, "access_level": "ACCESSIBLE"}
+    seen = set()
+    for _ in range(100):
+        response = identity_client.list_compartments(**kwargs)
+        for item in _normalize_items(response.data):
+            if getattr(item, "id", None):
+                compartments[item.id] = item
+        page = response.headers.get("opc-next-page")
+        if not page:
+            break
+        if page in seen:
+            warnings.append("The compartment listing repeated a continuation token.")
+            break
+        seen.add(page)
+        kwargs["page"] = page
+    else:
+        warnings.append("The compartment listing reached the 100-page limit.")
 
-        list_result = oci.pagination.list_call_get_all_results(
-            identity_client.list_compartments,
-            compartment_id=tenancy_id,
-            compartment_id_in_subtree=True,
-            access_level="ACCESSIBLE",
-        )
-        compartments.extend(_normalize_items(list_result.data))
-
-        deduped = {}
-        for compartment in compartments:
-            compartment_id = getattr(compartment, "id", None)
-            if compartment_id:
-                deduped[compartment_id] = compartment
-
-        return _result_payload(
-            [CompartmentModel.from_oci_model(compartment).model_dump() for compartment in deduped.values()]
-        )
-    except Exception as e:
-        logger.error(f"Error listing compartments: {e}")
-        raise
+    result = _result_payload([CompartmentModel.from_oci_model(row).model_dump() for row in compartments.values()])
+    if warnings:
+        result.update(incomplete=True, warnings=warnings)
+    return result
 
 
 @tool(
@@ -3152,7 +3058,7 @@ def get_latest_twin_state(
     )
 
 
-@tool(description="Passively validate whether a twin is reporting snapshot data.")
+@tool(description="Check snapshot availability and observation time. Current reporting requires evidence of change.")
 def validate_twin_readiness(
     digital_twin_instance_id: Annotated[str | None, "The digital twin instance OCID"] = None,
     digital_twin_instance_name: Annotated[str | None, "The digital twin instance display name"] = None,
@@ -3173,7 +3079,7 @@ def validate_twin_readiness(
     )
 
 
-@tool(description="Mint and return an IoT Data API bearer token plus the resolved domain context.")
+@tool(description="Return a reusable IoT Data API bearer from cache or an approved ORDS token request, plus domain context.")
 def get_data_api_token(
     iot_domain_id: Annotated[str | None, "The IoT domain OCID"] = None,
     iot_domain_display_name: Annotated[str | None, "The IoT domain display name"] = None,
@@ -3189,7 +3095,7 @@ def get_data_api_token(
     return _as_tool_result(token_payload)
 
 
-@tool(description="Fetch the raw command detail record for an ORDS request ID.")
+@tool(description="Fetch a raw command by ORDS record ID. The OCI opc-request-id is a separate identifier.")
 def get_raw_command_by_request_id(
     request_id: Annotated[str, "The IoT Data API raw command record ID"],
     iot_domain_id: Annotated[str | None, "The IoT domain OCID"] = None,
@@ -3231,7 +3137,7 @@ def list_recent_raw_commands_for_twin(
     limit_error = _limit_error(field_name="limit", value=limit)
     if limit_error:
         return limit_error
-    rows = list_recent_raw_commands_for_twin_impl(
+    return list_recent_raw_commands_for_twin_impl(
         digital_twin_instance_id=digital_twin_instance_id,
         digital_twin_instance_name=digital_twin_instance_name,
         iot_domain_id=iot_domain_id,
@@ -3242,27 +3148,25 @@ def list_recent_raw_commands_for_twin(
         since=since,
         until=until,
     )
-    if _is_error(rows):
-        return rows
-    ordered = _sort_desc(rows, "time_created")
-    return _as_tool_result(ordered[:limit])
 
 
-@tool(description="Invoke a raw command on a digital twin instance and wait for a terminal data-plane result.")
+@tool(description="Submit one device command and inspect a bounded ORDS sample. Candidate records cannot confirm delivery.")
 def invoke_raw_command_and_wait(
+    request_endpoint: Annotated[str, "Device endpoint for the outbound request"],
     digital_twin_instance_id: Annotated[str | None, "The digital twin instance OCID"] = None,
     digital_twin_instance_name: Annotated[str | None, "The digital twin instance display name"] = None,
     iot_domain_id: Annotated[str | None, "The IoT domain OCID for friendly twin lookup"] = None,
     iot_domain_display_name: Annotated[str | None, "The IoT domain display name for friendly twin lookup"] = None,
     domain_short_id: Annotated[str | None, "The IoT domain short ID for friendly twin lookup"] = None,
     compartment_id: Annotated[str | None, "Compartment OCID for friendly domain lookup"] = None,
-    request_endpoint: Annotated[str, "Device endpoint for the outbound request"] = "",
     request_data_format: Annotated[str, "TEXT, JSON, or BINARY"] = "TEXT",
     request_data: Annotated[object, "Request payload"] = "",
     response_endpoint: Annotated[str | None, "Optional response endpoint"] = None,
     request_duration: Annotated[str | None, "Request duration string"] = None,
     response_duration: Annotated[str | None, "Response duration string"] = None,
-    timeout: Annotated[int, "Maximum seconds to wait for a terminal result"] = 30,
+    timeout: Annotated[int, "Maximum seconds for the post-submission ORDS search"] = 30,
+    opc_retry_token: Annotated[str | None, "Optional stable OCI retry token for this submission"] = None,
+    request_data_content_type: Annotated[str | None, "MIME content type of the payload"] = None,
 ):
     result = invoke_raw_command_and_wait_impl(
         digital_twin_instance_id=digital_twin_instance_id,
@@ -3277,6 +3181,8 @@ def invoke_raw_command_and_wait(
         response_endpoint=response_endpoint,
         request_duration=request_duration,
         response_duration=response_duration,
+        opc_retry_token=opc_retry_token,
+        request_data_content_type=request_data_content_type,
         timeout=timeout,
     )
     return _as_tool_result(result)
@@ -3284,6 +3190,7 @@ def invoke_raw_command_and_wait(
 
 @tool(description="Wait for a twin snapshot update after a given timestamp.")
 def wait_for_twin_update(
+    since: Annotated[str, "RFC 3339 timestamp"],
     digital_twin_instance_id: Annotated[str | None, "The digital twin instance OCID"] = None,
     digital_twin_instance_name: Annotated[str | None, "The digital twin instance display name"] = None,
     iot_domain_id: Annotated[str | None, "The IoT domain OCID for friendly twin lookup"] = None,
@@ -3291,7 +3198,6 @@ def wait_for_twin_update(
     domain_short_id: Annotated[str | None, "The IoT domain short ID for friendly twin lookup"] = None,
     compartment_id: Annotated[str | None, "Compartment OCID for friendly domain lookup"] = None,
     content_path: Annotated[str | None, "Optional exact snapshot content path"] = None,
-    since: Annotated[str, "RFC 3339 timestamp"] = "",
     timeout: Annotated[int, "Maximum seconds to wait"] = 30,
 ):
     if not since:
@@ -3331,7 +3237,7 @@ def list_recent_rejected_data_for_twin(
     limit_error = _limit_error(field_name="limit", value=limit)
     if limit_error:
         return limit_error
-    rows = list_recent_rejected_data_for_twin_impl(
+    return list_recent_rejected_data_for_twin_impl(
         digital_twin_instance_id=digital_twin_instance_id,
         digital_twin_instance_name=digital_twin_instance_name,
         iot_domain_id=iot_domain_id,
@@ -3342,10 +3248,7 @@ def list_recent_rejected_data_for_twin(
         since=since,
         until=until,
     )
-    if _is_error(rows):
-        return rows
-    ordered = _sort_desc(rows, "time_received")
-    return _as_tool_result(ordered[:limit])
+
 
 @tool(
     description="Health check endpoint for the OCI IoT MCP server."
@@ -3360,13 +3263,16 @@ def health_check():
 
 def main():
     """Main function to run the MCP server."""
+    modes = {"--shared-http", "--shared-http-read-only", "--shared-http-cloud-disabled", "--offline-fixture-http"}
+    if sys.argv[1:] and sum(arg in modes for arg in sys.argv[1:]) != 1:
+        raise SystemExit(2)
     if "--shared-http" in sys.argv[1:]:
         import argparse
         from pathlib import Path
         import uvicorn
         from .shared_http import build_full_shared_http_app, load_caller_tokens
 
-        parser = argparse.ArgumentParser(description="Authenticated full IoT HTTP service")
+        parser = argparse.ArgumentParser(allow_abbrev=False, description="Authenticated full IoT HTTP service")
         parser.add_argument("--shared-http", action="store_true", required=True)
         parser.add_argument("--caller-config", type=Path, required=True)
         parser.add_argument("--environment-config", type=Path, required=True)
@@ -3391,7 +3297,7 @@ def main():
         from .shared_http import build_shared_readonly_http_app, load_caller_tokens
         from .shared_readonly import load_read_policy
 
-        parser = argparse.ArgumentParser(description="Authenticated bounded OCI IoT read-only HTTP mode")
+        parser = argparse.ArgumentParser(allow_abbrev=False, description="Authenticated bounded OCI IoT read-only HTTP mode")
         parser.add_argument("--shared-http-read-only", action="store_true", required=True)
         parser.add_argument("--caller-config", type=Path, required=True)
         parser.add_argument("--read-policy", type=Path, required=True)
@@ -3413,7 +3319,7 @@ def main():
         from .shared_http import build_shared_http_app, load_caller_tokens
 
         parser = argparse.ArgumentParser(
-            description="Authenticated shared HTTP catalog; cloud operations disabled"
+            allow_abbrev=False, description="Authenticated shared HTTP catalog; cloud operations disabled"
         )
         parser.add_argument("--shared-http-cloud-disabled", action="store_true", required=True)
         parser.add_argument("--caller-config", type=Path, required=True)
@@ -3434,7 +3340,7 @@ def main():
 
         from .runtime_http import build_fixture_app
 
-        parser = argparse.ArgumentParser(description="Synthetic local HTTP fixture; no OCI capability")
+        parser = argparse.ArgumentParser(allow_abbrev=False, description="Synthetic local HTTP fixture; no OCI capability")
         parser.add_argument("--offline-fixture-http", action="store_true", required=True)
         parser.add_argument("--caller-config", type=Path, required=True)
         parser.add_argument("--listen-host", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1")
@@ -3455,9 +3361,9 @@ def main():
                     access_log=False, log_level="warning")
         return
     try:
-        mcp.run()
-    except Exception as e:
-        logger.error(f"Error running MCP server: {e}")
+        mcp.run(transport="stdio")
+    except Exception:
+        logger.error("Error running MCP server")
         raise
 
 if __name__ == "__main__":

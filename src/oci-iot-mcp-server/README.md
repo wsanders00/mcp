@@ -15,6 +15,10 @@ service. It includes:
 uv run oracle.oci-iot-mcp-server
 ```
 
+An ordinary launch explicitly selects stdio, including when the environment sets
+`FASTMCP_TRANSPORT`. HTTP requires one of the four documented mode flags. Unknown
+or conflicting flags stop startup.
+
 ### Shared cloud-disabled HTTP catalog
 
 The shared HTTP mode serves this server's actual MCP tool catalog over
@@ -51,7 +55,11 @@ set, and unauthorized caller is rejected before OCI client construction.
 The SDK client is created on the first permitted call and held for one
 credential generation; restart the service after reauthentication. Only exact
 HTTPS GET endpoints for the configured targets are allowed, with redirects and
-environment proxies disabled.
+environment proxies disabled. The reader serializes OCI operations off the HTTP
+event loop. Changed credential files require a restart. If the SDK tries to reset
+its session, the request stops before any unguarded retry. Restricted results
+use SDK field names such as `display_name`. Standard readers map this to `name` and
+can also return the response ETag.
 
 The private JSON policy is version 1 and must be a regular, nonsymlink file
 owned by the service UID with mode `0600`. Its fields are `region`, `profile`,
@@ -142,7 +150,7 @@ credentials or a live OCI service.
 | update_digital_twin_relationship | Updates a specific digital twin relationship by its identifier |
 | derive_domain_context | Derives normalized IoT domain context for ORDS and operator workflows |
 | get_data_api_token | Mints and returns an IoT Data API bearer token plus the resolved domain context |
-| get_raw_command_by_request_id | Fetches the raw command detail record for an ORDS request ID |
+| get_raw_command_by_request_id | Fetches a raw command by its ORDS record ID |
 | create_iot_domain | Creates a new IoT domain in a specified IoT domain group |
 | create_iot_domain_group | Creates a new IoT domain group in a specified compartment |
 | change_iot_domain_compartment | Moves a specific IoT domain to a different compartment |
@@ -155,7 +163,7 @@ credentials or a live OCI service.
 | delete_iot_domain | Deletes a specific IoT domain by its identifier |
 | delete_iot_domain_group | Deletes a specific IoT domain group by its identifier |
 | invoke_raw_command | Invokes a raw command on a specific digital twin instance |
-| invoke_raw_command_and_wait | Invokes a raw command on a digital twin instance and waits for a terminal data-plane result |
+| invoke_raw_command_and_wait | Submits once and reports unconfirmed ORDS candidates with the OCI request ID |
 | get_iot_domain | Retrieves a specific IoT domain by its identifier |
 | get_iot_domain_group | Retrieves a specific IoT domain group by its identifier |
 | list_iot_flow_runtimes_page | Lists one bounded SDK page of Flow Runtimes with pagination and request metadata |
@@ -188,7 +196,7 @@ credentials or a live OCI service.
 | get_raw_command_data | Gets a raw command data record by identifier from the Oracle IoT Data API for a specific IoT domain |
 | get_twin_platform_context | Returns the control-plane and domain-context resources that explain how a twin is wired into OCI IoT |
 | get_latest_twin_state | Summarizes up to 20 records per collection for one twin |
-| validate_twin_readiness | Passively validates whether a twin is reporting snapshot data |
+| validate_twin_readiness | Checks snapshot availability, latest observation time and token source |
 | list_recent_raw_commands_for_twin | Lists recent raw command records for a digital twin instance |
 | list_recent_rejected_data_for_twin | Lists recent rejected ingest records for a digital twin instance |
 | wait_for_twin_update | Waits for a twin snapshot update after a given timestamp |
@@ -299,7 +307,8 @@ delegation-token or OKE workload-identity auth.
 For the direct OCI IoT Data API tools, you can also provide a bearer token through the
 `OCI_IOT_DATA_API_ACCESS_TOKEN` environment variable.
 
-For ORDS-backed operator tools, set:
+For automatic ORDS access, [approve the issuer](#ords-credentials-and-token-behavior)
+and provide the following secrets through the existing launch environment.
 
 - `OCI_IOT_ORDS_CLIENT_ID`
 - `OCI_IOT_ORDS_CLIENT_SECRET`
@@ -307,6 +316,25 @@ For ORDS-backed operator tools, set:
 - `OCI_IOT_ORDS_PASSWORD`
 
 ## Usage Notes
+
+- For reads, a twin OCID takes precedence over its name and domain qualifiers. A
+  domain OCID takes precedence over friendly domain selectors. With both a name and
+  short ID, matching either can produce a candidate. Command writes require every
+  supplied qualifier to agree. Use unique OCIDs when a name is ambiguous.
+- A short-ID search can require up to 100 distinct domain detail reads. An
+  inaccessible or missing detail or a reached bound returns `incomplete_lookup`.
+- Set `include_page_info=true` on `list_iot_domains`, `list_iot_domain_groups`,
+  `list_work_requests`, `list_work_request_errors` or `list_work_request_logs` to get
+  `result.items` and `result.opc_next_page`. Pass the token as `page` even after an
+  empty page. Omitting the flag preserves the rows-only result. Check `incomplete`
+  and `warnings` on compartment scans.
+- Domain and group creates retain the HTTP status, request ID and work request ID
+  when available. Acceptance can precede completion. Inspect `get_work_request`
+  for status, resources, progress and timing. Use the current detail reader's
+  `etag` for `if_match` and read the resource back after the change completes.
+- DIRECT requires a list of identity group names, ORDS a valid IAM host and APEX
+  an initial workspace password. VCN and group lists also accept JSON array strings.
+  Configuring an ORDS host in OCI grants no permission to send credentials to it.
 
 - `get_digital_twin_instance_content` supports `should_include_metadata=true` to include digital twin
   instance metadata in the response payload.
@@ -354,7 +382,9 @@ For ORDS-backed operator tools, set:
    `_metadata.<property>.timeObserved` alongside the property value. A value without a timestamp has unknown observation
    time. Metadata alone leaves both the latest value and observation time unknown. A twin's
    last-heard time and the query time cannot date a measurement. If the content read fails,
-   report the failure and retain the gateway association.
+   report the failure and retain the gateway association. Even with a reading, the
+   association establishes configured topology only. Whether this gateway forwarded
+   this particular reading remains unknown without an event linking them.
 
 For either scan, continue past a nonempty service page with zero matching rows and a next token.
 On a read failure, repeated token, empty service page with a next token, or caller limit with
@@ -409,11 +439,12 @@ do not assume an upgraded twin can switch to an adapter for an older model.
   returns the first available row with a null timestamp. An empty collection returns a null row and time.
   The raw-command and rejected-data entries use creation time and receipt time, respectively.
   For current property readings, call `get_digital_twin_instance_content` with `should_include_metadata=true`.
-- `validate_twin_readiness` is the passive health check when an agent needs to confirm selector
-  resolution, domain context, ORDS credential presence, token minting, and whether snapshot data is
-  actually arriving.
-- These tools intentionally return structured teaching payloads rather than raw ORDS collection pages so
-  an agent can reason about topology and state with fewer follow-up calls.
+  Check `sampled_counts`, `incomplete_sources` and `source_errors` before drawing
+  conclusions from an empty source. Healthy sources remain available if another fails.
+- `validate_twin_readiness` reports token reuse in `token_access.cache_hit` within
+  the check details. The snapshot check reports availability and the latest usable
+  observation time. Current reporting stays unknown until a change is observed.
+  A cached token does not establish fresh authentication.
 
 ## Gateway-Aware Twin Instances
 
@@ -523,23 +554,73 @@ Count relationship topology across bounded pages:
 
 ## ORDS Credentials And Token Behavior
 
-- `get_data_api_token` returns a live bearer token and expiry metadata to the MCP caller.
-- Treat the returned bearer token as a secret and do not log, persist, or echo it beyond the intended
-  caller.
-- Minted tokens are cached process-locally by IoT domain and credential fingerprint until expiry. The
-  cache is not persisted, is cleared by process restart, and tokens must never be logged.
-- `get_twin_platform_context`, `get_latest_twin_state`, `validate_twin_readiness`,
-  `invoke_raw_command_and_wait`, `get_raw_command_by_request_id`, `list_recent_raw_commands_for_twin`,
-  `list_recent_rejected_data_for_twin`, and `wait_for_twin_update` resolve ORDS access automatically
-  from the provided domain and twin selectors.
-- When the ORDS credentials (`OCI_IOT_ORDS_CLIENT_ID`, `OCI_IOT_ORDS_CLIENT_SECRET`, `OCI_IOT_ORDS_USERNAME`,
-  and `OCI_IOT_ORDS_PASSWORD`) are configured, `get_data_api_token`, `get_latest_twin_state`, and
-  `validate_twin_readiness` can mint tokens on the caller’s behalf without an explicit bearer token
-  input. Callers can still supply a pre-minted token via `access_token` if they prefer to reuse it.
-- `list_recent_raw_commands_for_twin` and `list_recent_rejected_data_for_twin` enforce a `limit` in the
-  range `1` to `100`; values outside that range result in validation failures.
-- `wait_for_twin_update` always requires the `since` argument and the value must be a valid RFC 3339
-  timestamp so the helper can poll after the specified cursor.
+Start with `derive_domain_context` using an IoT domain name and compartment. Check
+`ords_readiness` for the next step. This operation and `get_twin_platform_context`
+use OCI access without minting a bearer or scanning IAM. For a current reading,
+try `get_digital_twin_instance_content` with `should_include_metadata=true`.
+
+### Approve one issuer per launch configuration
+
+Automatic ORDS access now requires `OCI_IOT_ORDS_ALLOWED_IDENTITY_HOSTS`. Existing
+installations need this setting too. A credential owner or service operator can
+start from a familiar IoT domain name in the server's Python environment.
+
+```sh
+python -m oracle.oci_iot_mcp_server.ords_setup --profile FACTORY \
+  --iot-domain-name "Phoenix Factory" --compartment-id "<compartment OCID>"
+```
+
+Use `--iot-domain-id` instead for a known IoT OCID. The helper checks the IoT
+configuration against active IAM domains using signed OCI requests. IAM discovery
+starts at the profile's tenancy root. Supply `--iam-compartment-id` for another
+scope or `--identity-domain-id` to check a known IAM domain directly. If access is
+missing or no unique match is found, ask the IAM administrator for the correct
+scope or domain OCID. The helper never tests ORDS credentials against candidates.
+
+Confirm independently with the credential owner that **both the OAuth application
+and the ORDS user belong to the displayed issuer**. A matching IAM domain alone
+cannot establish that. Cancel if unsure. After confirmation, copy the single
+non-secret assignment into the named launch configuration and restart once.
+An administrator with an independently verified host can supply it directly.
+
+```text
+OCI_IOT_ORDS_ALLOWED_IDENTITY_HOSTS=idcs-example.identity.oraclecloud.com
+```
+
+Use one exact bare hostname per credential set. Lists, wildcards and suffixes
+are rejected. A changed host blocks both cached and new tokens until verified
+again. The helper runs outside MCP, changes no configuration and reads no ORDS
+secrets. Direct Data API tools with an independent bearer and ordinary OCI
+operations remain available without this setup.
+
+### Automatic access and command results
+
+- `get_data_api_token`, `get_latest_twin_state`, `validate_twin_readiness`,
+  `invoke_raw_command_and_wait`, `get_raw_command_by_request_id`,
+  `list_recent_raw_commands_for_twin`, `list_recent_rejected_data_for_twin` and
+  `wait_for_twin_update` use the approved issuer and four ORDS credentials.
+  They have no `access_token` input. Tokens are cached in memory until expiry,
+  scoped to the domain, group, data host, region, issuer and credentials.
+  `get_data_api_token` returns a reusable secret. Keep it out of logs and transcripts.
+- Recent searches accept limits from 1 to 100. They sort the sampled rows using
+  offset-aware RFC 3339 times with full fractional precision. Without a time window
+  the sample is at most the larger of 20 and the limit. With a window it is at most
+  500. Check `sampled_count`, `unusable_time_count` and `incomplete`. Global service
+  ordering is unverified.
+- `wait_for_twin_update` requires an RFC 3339 `since` and a positive timeout.
+  Each poll scans up to 500 rows. Timeout results describe the last sample and
+  flag incomplete scans. The wait starts with polling. Command search starts at
+  acceptance. Each request is limited by the remaining budget, but in-flight I/O
+  can finish late. A late response cannot establish an on-time observation.
+- Both command tools require a nonempty endpoint and accept an optional stable
+  `opc_retry_token`. They issue one submission. An uncertain response leaves
+  submission unknown. After acceptance, `invoke_raw_command_and_wait` checks one
+  bounded sample for possible matches. The service supplies no verified link
+  between `opc_request_id` and the ORDS record ID. Delivery remains **unconfirmed**
+  even for one similar completed row. `ords_record_id` and its legacy alias
+  `request_id` identify a sole candidate when present. Inspect recent commands
+  or use `get_raw_command_by_request_id` with the ORDS ID. A refusal means failed
+  delivery for that record. Never resend automatically after an uncertain outcome.
 
 ## IoT Data API Notes
 
@@ -551,8 +632,6 @@ Count relationship topology across bounded pages:
   before an HTTP request is sent.
 - Direct list/get raw, snapshot, historized, rejected, and rawCommand helpers also require an
   `access_token` parameter unless the `OCI_IOT_DATA_API_ACCESS_TOKEN` environment variable is set.
-- The Data API also requires a bearer token. Pass it with the `access_token` parameter or set
-  `OCI_IOT_DATA_API_ACCESS_TOKEN`.
 - If `region` is omitted, the tools default to the region in the configured OCI profile.
 - List-style Data API tools accept optional `query_params` as an object or JSON string and pass them
   through to the API query string.
@@ -565,7 +644,7 @@ Count relationship topology across bounded pages:
 - The Data API base URL format is:
 
 ```text
-https://{iot_domain_group_short_id}.data.iot.{region}.oci.oraclecloud.com/ords/{iot_domain_short_id}
+https://{iot_domain_group_short_id}.data.iot.{region}.oci.oraclecloud.com/ords/{iot_domain_short_id}/20250531/
 ```
 
 ## Examples
@@ -616,7 +695,7 @@ Get the latest observed records for a twin:
 }
 ```
 
-Passively validate whether a twin is reporting snapshot data:
+Check snapshot availability and observation time.
 
 ```json
 {
@@ -643,7 +722,7 @@ List raw data from the OCI IoT Data API:
 }
 ```
 
-Invoke a raw command and wait for the resulting data-plane record by friendly twin name:
+Submit one command to a test twin and inspect the returned submission evidence.
 
 ```json
 {
@@ -651,10 +730,10 @@ Invoke a raw command and wait for the resulting data-plane record by friendly tw
   "arguments": {
     "digital_twin_instance_name": "pump-17",
     "iot_domain_id": "ocid1.iotdomain.oc1..example",
-    "request_endpoint": "/commands/reboot",
+    "request_endpoint": "/commands/status",
     "request_data_format": "JSON",
     "request_data": {
-      "force": true
+      "includeVersion": true
     }
   }
 }
@@ -717,7 +796,12 @@ There is no watcher or automatic authentication/renewal. The operator maintains
 credentials with existing upstream token-manager controls; same-identity refresh
 requires one explicit restart to clear signer/client/ORDS caches.
 
-This environment binding is not a compartment, resource or region fence. Normal
+**Full-mode caller authority.** Admit only callers trusted for every exposed
+operation, including mutations and reusable bearer retrieval. Separate caller
+tokens identify callers and confer the same backend authority. Use the restricted
+mode or separate deployments when callers need different permissions.
+
+The environment binding selects the service identity. Normal
 handlers retain their selectors, including Data API region. Data API/ORDS inputs
 are independent of OCI security-token auth. `get_data_api_token` normally returns
 a bearer credential; actual invocation needs specific credential-handling
@@ -727,7 +811,5 @@ permission/resource errors must not trigger reauthentication.
 
 Host-owned native packaging, promotion, explicit `codex --oracle` selection,
 service lifetime and transition approval are documented in the host runtime
-README. The separately staged native runtime pins published Common 0.1.3,
-FastMCP 3.4.5 and Python
-3.13.15 for Mac ARM64. Offline tests use synthetic credentials and mocked calls;
+README. Verify installed runtime versions separately from this source checkout. Offline tests use synthetic credentials and mocked calls;
 they establish no current cloud readiness.

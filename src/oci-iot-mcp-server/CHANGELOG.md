@@ -4,11 +4,18 @@
 
 ### Breaking Changes
 
+- Automatic ORDS access now requires one exact operator-approved issuer in `OCI_IOT_ORDS_ALLOWED_IDENTITY_HOSTS` per launch configuration. Run the [operator setup helper](README.md#approve-one-issuer-per-launch-configuration) or configure an independently verified host and restart. Direct bearer tools and OCI-only reads remain available.
+- Command submission requires a nonempty endpoint and consistent write selectors. The combined tool returns unconfirmed candidate IDs instead of attributing delivery to a similar record. Check `submission` and `delivery` before taking action. Snapshot waits require `since` in discovery. Both waits reject nonpositive timeouts.
+- Ordinary launch explicitly selects stdio. Unknown or conflicting mode flags stop startup. Shared full-mode profiles must declare their key and security token directly.
+
 - Shared read-only mode now requires absolute OCI config, key, and security-token paths; relative and tilde-style paths fail before authentication.
 - `auto` selects session-token auth only when `security_token_file` is declared directly in the selected profile; a token inherited from `[DEFAULT]` now selects API-key auth. An explicitly selected session-token profile must declare its own token file, and an invalid declared token fails closed instead of falling back to API-key auth.
 - OKE and delegation authentication reject simultaneous token-file and inline-token inputs. OKE no longer gives the inline token precedence.
 
 ### Added
+
+- Add operator-guided IAM issuer discovery, domain readiness guidance and MCP effect hints. Expose page metadata on domain, group and work-request lists through `include_page_info`.
+- Preserve ETags, provisioning request IDs, work progress, domain settings and model associations. Report sampled counts and partial data sources. Readiness distinguishes token reuse, available observations and current reporting.
 
 - Add `list_digital_twin_instances_page` to return one SDK page with continuation and request metadata.
 
@@ -38,6 +45,9 @@
 
 ### Fixed
 
+- Use the dated Data API routes for direct reads. Order records by full-precision instants, enforce polling budgets, bound inventory scans and resolve short IDs from domain details.
+- Validate data-access settings and raw command formats before mutation. Preserve accepted submissions across failed searches and prevent automatic command replay.
+
 - `wait_for_twin_update` now detects observations after the cursor even when they differ only beyond microsecond precision.
 
 - Select snapshot and historized records in `get_latest_twin_state` by their observation time, accounting for UTC offsets and fractional seconds. Report a null observation time when none is available.
@@ -45,6 +55,9 @@
 - Resolve friendly domain names/short IDs and twin names across SDK pages instead of claiming absence or uniqueness from the first page. Lookup requests 100 rows per page, bounded by 100 pages or 10,000 returned rows; incomplete or repeated-token scans fail with `incomplete_lookup` and OCID retry guidance. Additional list calls add latency. Ambiguity may return early with only the first two distinct matching candidates; public list-tool shapes are unchanged.
 
 ### Security
+
+- Enforce issuer approval before ORDS credential and cache access. Scope tokens to the resolved target, clear stale client selection on file changes and keep payloads and response bodies out of affected errors.
+- Keep restricted SDK reads serialized off the event loop and fail closed on session replacement or credential drift.
 
 - Apply the upstream Data API endpoint checks and explicit redirect refusal to shared workflow collection requests.
 

@@ -18,6 +18,7 @@ from .data_plane import (
     list_rejected_data_records,
     list_snapshot_records,
     require_token_credentials,
+    require_operator_trust,
 )
 from .errors import error_result
 from .domain_context import derive_domain_context
@@ -32,7 +33,7 @@ def _is_error(payload) -> bool:
 def _latest_by_field(rows: list[dict], field_name: str) -> dict | None:
     if not rows:
         return None
-    return max(rows, key=lambda row: row.get(field_name) or "")
+    return max(rows, key=lambda row: observation_time_key(row.get(field_name)) or (datetime.min.replace(tzinfo=UTC), ""))
 
 
 def _latest_observation(rows: list[dict]) -> tuple[dict | None, str | None]:
@@ -80,11 +81,20 @@ def resolve_twin_bundle(
 
     adapter = None
     model = None
+    model_id = twin.get("digital_twin_model_id")
     if twin.get("digital_twin_adapter_id"):
         adapter = get_digital_twin_adapter_record(twin["digital_twin_adapter_id"])
-        model_id = adapter.get("digital_twin_model_id")
-        if model_id:
-            model = get_digital_twin_model_record(model_id)
+        if adapter.get("iot_domain_id") not in (None, twin["iot_domain_id"]):
+            return error_result(code="conflicting_domain_ids", message="Twin and adapter reference different domains.")
+        adapter_model_id = adapter.get("digital_twin_model_id")
+        if model_id and adapter_model_id and model_id != adapter_model_id:
+            return error_result(
+                code="conflicting_model_ids", message="Twin and adapter reference different models.",
+                details={"twin_model_id": model_id, "adapter_model_id": adapter_model_id},
+            )
+        model_id = model_id or adapter_model_id
+    if model_id:
+        model = get_digital_twin_model_record(model_id)
 
     return {
         "twin": twin,
@@ -116,6 +126,9 @@ def resolve_twin_bundle_with_token(
     if _is_error(bundle):
         return bundle
 
+    trust = require_operator_trust(domain_context=bundle["domain_context"], env=os.environ)
+    if _is_error(trust):
+        return trust
     credentials = require_token_credentials(os.environ)
     if _is_error(credentials):
         return credentials
@@ -129,16 +142,17 @@ def resolve_twin_bundle_with_token(
     except DataApiTokenError as exc:
         return error_result(
             code=exc.code,
-            message=str(exc),
+            message="IoT Data API token access failed.",
             retry_hint=exc.retry_hint,
-            details=exc.details,
+            details={key: value for key, value in exc.details.items()
+                     if key in {"status", "opc_request_id"}},
         )
-    except Exception as exc:
+    except Exception:
         return error_result(
             code="data_plane_error",
             message="Failed to mint an IoT Data API bearer token.",
             retry_hint="Verify the ORDS credentials and domain access, then retry.",
-            details={"reason": str(exc)},
+
         )
     return bundle, token
 
@@ -165,6 +179,7 @@ def resolve_gateway_topology(bundle: dict, *, gateway_children_limit: int = 100)
     gateway_ids = twin.get("gateways") or []
     topology = {
         "connectivity_type": connectivity_type,
+        "forwarding_status": "unknown",
         "gateways": gateway_ids,
         "gateway_twins": [],
         "gateway_resolution_errors": [],
@@ -219,7 +234,7 @@ def resolve_gateway_topology(bundle: dict, *, gateway_children_limit: int = 100)
         topology["indirect_children"] = [
             child for child in child_page["items"] if twin["id"] in (child.get("gateways") or [])
         ]
-        topology["child_discovery_truncated"] = bool(child_page.get("opc_next_page"))
+        topology["child_discovery_truncated"] = bool(child_page.get("opc_next_page") or child_page.get("incomplete"))
         if topology["child_discovery_truncated"]:
             topology["warnings"].append(
                 "Indirect child discovery is bounded to one SDK list call and may not include every child twin."
@@ -316,16 +331,11 @@ def validate_twin_readiness_impl(
     twin = bundle["twin"]
     domain_context = bundle["domain_context"]
     base_url = build_ords_base_url(domain_context)
-    credential_check = require_token_credentials(os.environ)
-    if _is_error(credential_check):
-        return credential_check
-
-    snapshot_rows = list_snapshot_records(
-        base_url=base_url,
-        token=token.access_token,
-        digital_twin_instance_id=twin["id"],
-        target_count=10,
+    snapshot_rows, snapshot_error = _read_records(
+        list_snapshot_records, base_url=base_url, token=token.access_token,
+        digital_twin_instance_id=twin["id"], target_count=10,
     )
+    _, observed_at = _latest_observation(snapshot_rows)
 
     checks = [
         _build_check(
@@ -344,19 +354,24 @@ def validate_twin_readiness_impl(
         _build_check(
             "ords_credentials",
             "ok",
-            credential_check["data"],
+            {"validated_during_token_access": True},
         ),
         _build_check(
-            "token_mint",
+            "token_access",
             "ok",
-            {"expires_at": getattr(token, "expires_at", None)},
+            {"expires_at": getattr(token, "expires_at", None),
+             "cache_hit": getattr(token, "cache_hit", False)},
         ),
         _build_check(
             "snapshot_read",
-            "ok" if snapshot_rows else "warning",
+            "error" if snapshot_error else "warning" if not snapshot_rows or getattr(snapshot_rows, "incomplete", False) else "ok",
             {
                 "count": len(snapshot_rows),
-                "message": "No snapshot records found" if not snapshot_rows else None,
+                "incomplete": bool(getattr(snapshot_rows, "incomplete", False)),
+                "observed_at": observed_at,
+                "reporting_status": "unknown",
+                **({"error": snapshot_error} if snapshot_error else {}),
+                "message": "No snapshot records found" if not snapshot_rows and not snapshot_error else None,
             },
         ),
     ]
@@ -418,30 +433,16 @@ def get_latest_twin_state_impl(
     bundle, token = resolved
     base_url = build_ords_base_url(bundle["domain_context"])
     twin_id = bundle["twin"]["id"]
-    snapshot_rows = list_snapshot_records(
-        base_url=base_url,
-        token=token.access_token,
-        digital_twin_instance_id=twin_id,
-        target_count=20,
-    )
-    historized_rows = list_historized_records(
-        base_url=base_url,
-        token=token.access_token,
-        digital_twin_instance_id=twin_id,
-        target_count=20,
-    )
-    raw_command_rows = list_raw_command_records(
-        base_url=base_url,
-        token=token.access_token,
-        digital_twin_instance_id=twin_id,
-        target_count=20,
-    )
-    rejected_rows = list_rejected_data_records(
-        base_url=base_url,
-        token=token.access_token,
-        digital_twin_instance_id=twin_id,
-        target_count=20,
-    )
+    source_errors = {}
+    rows = {}
+    for source, reader in (("snapshot", list_snapshot_records), ("historized", list_historized_records),
+                           ("raw_command", list_raw_command_records), ("rejected_data", list_rejected_data_records)):
+        rows[source], failure = _read_records(reader, base_url=base_url, token=token.access_token,
+                                             digital_twin_instance_id=twin_id, target_count=20)
+        if failure:
+            source_errors[source] = failure
+    snapshot_rows, historized_rows = rows["snapshot"], rows["historized"]
+    raw_command_rows, rejected_rows = rows["raw_command"], rows["rejected_data"]
 
     latest_snapshot, snapshot_time = _latest_observation(snapshot_rows)
     latest_historized, historized_time = _latest_observation(historized_rows)
@@ -450,6 +451,11 @@ def get_latest_twin_state_impl(
 
     return {
         "twin": bundle["twin"],
+        "sample_limit_per_source": 20,
+        "source_errors": source_errors,
+        "sampled_counts": {source: len(records) for source, records in rows.items()},
+        "incomplete_sources": [source for source, records in rows.items()
+                               if source in source_errors or getattr(records, "incomplete", False)],
         "latest_snapshot": latest_snapshot,
         "latest_historized": latest_historized,
         "latest_raw_command": latest_raw_command,
@@ -461,3 +467,21 @@ def get_latest_twin_state_impl(
             "rejected_data": latest_rejected.get("time_received") if latest_rejected else None,
         },
     }
+
+
+def _read_records(reader, **kwargs):
+    """Keep usable sources when another bounded data read fails."""
+    try:
+        rows = reader(**kwargs)
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            return [], {"code": "malformed_data", "message": "Data source returned malformed records."}
+        return rows, None
+    except Exception as exc:
+        details = {}
+        status = getattr(exc, "status", None)
+        if isinstance(status, int):
+            details["status"] = status
+        request_id = getattr(exc, "request_id", None)
+        if isinstance(request_id, str):
+            details["opc_request_id"] = request_id
+        return [], {"code": "data_source_unavailable", "message": "Data source read failed.", **details}

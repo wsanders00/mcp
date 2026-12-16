@@ -47,3 +47,19 @@ def test_fixture_entry_rejects_bad_configuration_without_echo(tmp_path, kind):
             server.main()
     assert "private" not in str(error.value)
     run.assert_not_called()
+
+
+@pytest.mark.parametrize("args", [["--http"], ["--shared-http", "--shared-http-read-only"]])
+def test_unknown_or_conflicting_mode_never_starts(args):
+    with patch("sys.argv", ["server", *args]), patch("uvicorn.run") as http, patch.object(server.mcp, "run") as stdio:
+        with pytest.raises(SystemExit):
+            server.main()
+    http.assert_not_called()
+    stdio.assert_not_called()
+
+
+def test_inherited_http_transport_cannot_change_default(monkeypatch):
+    monkeypatch.setenv("FASTMCP_TRANSPORT", "http")
+    with patch("sys.argv", ["server"]), patch.object(server.mcp, "run") as run:
+        server.main()
+    run.assert_called_once_with(transport="stdio")

@@ -294,7 +294,8 @@ def test_auth_factory_does_not_cache_rotated_inline_delegation_tokens(monkeypatc
 def test_tool_decorator_registers_tool_and_returns_original_function(monkeypatch):
     registered = []
 
-    def fake_tool(*, description):
+    def fake_tool(*, description, annotations):
+        assert annotations.open_world_hint is True
         def registrar(func):
             registered.append((description, func.__name__))
 
@@ -622,7 +623,7 @@ def test_get_identity_client_logs_and_reraises_known_errors(monkeypatch, excepti
     with pytest.raises(type(exception)):
         server.get_identity_client("ALT")
 
-    assert logged == [f"{prefix} {exception}"]
+    assert logged == [prefix.rstrip(":")]
 
 
 def test_oci_config_token_query_and_url_helpers_cover_success_and_failure_paths(monkeypatch):
@@ -658,10 +659,10 @@ def test_oci_config_token_query_and_url_helpers_cover_success_and_failure_paths(
 
     monkeypatch.setattr(server, "get_default_region", lambda profile_name=None, auth_type=None: "us-phoenix-1")
     assert server._build_iot_data_api_url("group-short", "domain-short", "/rawData") == (
-        "https://group-short.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain-short/rawData"
+        "https://group-short.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain-short/20250531/rawData"
     )
     assert server._build_iot_data_api_url("group-short", "domain-short", "/rawData", region="eu-frankfurt-1") == (
-        "https://group-short.data.iot.eu-frankfurt-1.oci.oraclecloud.com/ords/domain-short/rawData"
+        "https://group-short.data.iot.eu-frankfurt-1.oci.oraclecloud.com/ords/domain-short/20250531/rawData"
     )
 
 
@@ -670,7 +671,7 @@ def test_build_iot_data_api_url_uses_principal_region_default(monkeypatch):
     monkeypatch.setattr(server, "get_default_region", lambda profile_name=None, auth_type=None: "us-phoenix-1")
 
     assert server._build_iot_data_api_url("group-short", "domain-short", "/rawData") == (
-        "https://group-short.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain-short/rawData"
+        "https://group-short.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain-short/20250531/rawData"
     )
 
 
@@ -679,7 +680,7 @@ def test_build_iot_data_api_url_uses_oke_region_default(monkeypatch):
     monkeypatch.setattr(server, "get_default_region", lambda profile_name=None, auth_type=None: "us-sanjose-1")
 
     assert server._build_iot_data_api_url("group-short", "domain-short", "/rawData") == (
-        "https://group-short.data.iot.us-sanjose-1.oci.oraclecloud.com/ords/domain-short/rawData"
+        "https://group-short.data.iot.us-sanjose-1.oci.oraclecloud.com/ords/domain-short/20250531/rawData"
     )
 
 
@@ -688,7 +689,7 @@ def test_build_iot_data_api_url_uses_oke_region_default(monkeypatch):
 async def test_list_raw_data_over_mcp_preserves_data_api_result(monkeypatch, status_code):
     payload = {"items": [{"id": "record1"}]} if status_code == 200 else {"message": "Service unavailable"}
     request = httpx.Request(
-        "GET", "https://group.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain/rawData"
+        "GET", "https://group.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain/20250531/rawData"
     )
     get = Mock(return_value=httpx.Response(status_code, json=payload, request=request))
     monkeypatch.setattr(server.httpx, "get", get)
@@ -719,7 +720,7 @@ def test_call_iot_data_api_handles_json_text_and_structured_errors(monkeypatch):
     monkeypatch.setattr(
         server,
         "_build_iot_data_api_url",
-        lambda **kwargs: "https://group-short.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain-short/rawData",
+        lambda **kwargs: "https://group-short.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain-short/20250531/rawData",
     )
 
     def fake_get(url, *, headers, timeout, follow_redirects):
@@ -770,7 +771,7 @@ def test_call_iot_data_api_handles_json_text_and_structured_errors(monkeypatch):
 
     logged = []
     monkeypatch.setattr(server.logger, "error", lambda message: logged.append(message))
-    request = httpx.Request("GET", "https://group-short.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain-short/rawData")
+    request = httpx.Request("GET", "https://group-short.data.iot.us-phoenix-1.oci.oraclecloud.com/ords/domain-short/20250531/rawData")
     response = httpx.Response(
         500,
         headers={"Content-Type": "application/json"},
@@ -793,7 +794,8 @@ def test_call_iot_data_api_handles_json_text_and_structured_errors(monkeypatch):
     assert result["ok"] is False
     assert result["error"]["code"] == "data_plane_http_error"
     assert result["error"]["details"]["status_code"] == 500
-    assert logged and "IoT Data API request failed" in logged[0]
+    assert logged == []
+    assert "bad" not in str(result) and "https:" not in str(result)
 
     monkeypatch.setattr(
         server.httpx,
@@ -839,8 +841,6 @@ def test_build_direct_invoke_raw_command_details_supports_all_formats(
     constructor_name,
     expected_request_data,
 ):
-    monkeypatch.setattr(server.oci.iot.models, constructor_name, _detail_factory(constructor_name))
-
     details = server._build_direct_invoke_raw_command_details(
         request_data_format=request_data_format,
         request_endpoint="/v1/cmd",
@@ -851,7 +851,7 @@ def test_build_direct_invoke_raw_command_details_supports_all_formats(
         request_data=request_data,
     )
 
-    assert details.kind == constructor_name
+    assert type(details).__name__ == constructor_name
     assert details.request_endpoint == "/v1/cmd"
     assert details.response_endpoint == "/v1/reply"
     assert details.request_duration == "PT1S"
@@ -865,6 +865,7 @@ def test_build_direct_invoke_raw_command_details_rejects_unknown_format():
         server._build_direct_invoke_raw_command_details(
             request_data_format="XML",
             request_endpoint="/v1/cmd",
+            request_data=None,
         )
 
 
@@ -2136,6 +2137,7 @@ def test_response_mutation_tools_return_response_metadata(monkeypatch, case):
     result = getattr(server, case["tool_name"])(**case["call_kwargs"])
 
     assert result == {
+        "accepted": True,
         "status": 202,
         "request_id": "req-123",
         "headers": {"etag": "etag-1"},
@@ -2246,7 +2248,7 @@ def test_invoke_raw_command_builds_details_through_helper_and_returns_response_m
         captured.update(kwargs)
         return _response(status=202, request_id="req-123", headers={"etag": "etag-1"}, data={"ok": True})
 
-    monkeypatch.setattr(server, "get_iot_client", lambda: SimpleNamespace(invoke_raw_command=method))
+    monkeypatch.setattr(server, "submit_raw_command", method)
 
     result = server.invoke_raw_command(
         digital_twin_instance_id="twin-1",
@@ -2313,22 +2315,25 @@ def test_list_compartments_includes_root_and_deduplicates_results(monkeypatch):
     )
     monkeypatch.setattr(server, "get_identity_client", lambda profile_name=None: (identity_client, "tenancy-1"))
 
-    def list_all_results(func, **kwargs):
-        assert func is identity_client.list_compartments
-        assert kwargs == {
-            "compartment_id": "tenancy-1",
-            "compartment_id_in_subtree": True,
-            "access_level": "ACCESSIBLE",
-        }
-        return SimpleNamespace(data=[root, child])
-
-    monkeypatch.setattr(server.oci.pagination, "list_call_get_all_results", list_all_results)
-
+    identity_client.list_compartments = Mock(return_value=SimpleNamespace(data=[root, child], headers={}))
     result = server.list_compartments()
 
+    identity_client.list_compartments.assert_called_once_with(
+        compartment_id="tenancy-1", compartment_id_in_subtree=True, access_level="ACCESSIBLE"
+    )
     assert result["result"][0]["id"] == "tenancy-1"
     assert result["result"][1]["id"] == "child-1"
     assert len(result["result"]) == 2
+
+
+def test_list_compartments_reports_missing_root_and_repeated_page(monkeypatch):
+    identity = Mock()
+    identity.get_compartment.side_effect = RuntimeError("private-marker")
+    identity.list_compartments.return_value = SimpleNamespace(data=[], headers={"opc-next-page": "same"})
+    monkeypatch.setattr(server, "get_identity_client", lambda: (identity, "root"))
+    result = server.list_compartments()
+    assert result["incomplete"] and len(result["warnings"]) == 2
+    assert identity.list_compartments.call_count == 2 and "private-marker" not in str(result)
 
 
 DATA_API_TOOL_CASES = [

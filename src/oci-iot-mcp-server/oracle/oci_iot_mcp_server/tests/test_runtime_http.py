@@ -147,8 +147,7 @@ def test_session_owner_delete_and_lifetime_capacity_bound():
             "mcp-protocol-version": "2025-03-26",
         })
         assert deleted.status_code == 200
-        # FastMCP 3.4.5 has no supported session-manager deletion API. Keep a
-        # lifetime initialization cap so expired/deleted sessions cannot grow its store.
+        # The fixture reserves slots for its process lifetime, including deleted sessions.
         assert client.post("/mcp", headers=HOST | {
             "authorization": f"Bearer {TOKEN_A}", "content-type": "application/json",
             "accept": "application/json, text/event-stream",

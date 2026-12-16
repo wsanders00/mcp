@@ -163,6 +163,10 @@ def test_policy_loader_requires_private_policy_config_and_credentials(tmp_path):
     policy.chmod(0o600)
     loaded = load_read_policy(policy)
     assert loaded.model_ids == frozenset({"model-id"})
+    token.write_text("changed-synthetic-token")
+    with pytest.raises(ToolError, match="credential files changed"):
+        RestrictedIoTReader(loaded)._ensure_client()
+
     policy.chmod(0o644)
     with pytest.raises(RuntimeError, match="^shared_readonly_configuration_invalid$"):
         load_read_policy(policy)
@@ -331,6 +335,7 @@ def test_startup_requires_exact_two_caller_mapping_and_rejects_extra_caller():
 
 
 def test_client_uses_exact_auth_user_agent_and_guarded_get(monkeypatch):
+    monkeypatch.setattr(RestrictedIoTReader, "_check_files", lambda self: None)
     signer = SimpleNamespace(api_key="ST$synthetic")
     auth = SimpleNamespace(tenancy_id="tenancy-id", region="us-test-1", signer=signer, config={})
 
@@ -365,6 +370,13 @@ def test_client_uses_exact_auth_user_agent_and_guarded_get(monkeypatch):
     assert reader._client.config["additional_user_agent"] == derived_user_agent()
     assert reader._client.base_client.session.trust_env is False
     assert reader._client.base_client.session.verify is True
+    _, _, request_options = reader._client.base_client.session.last
+    assert request_options["allow_redirects"] is False
+    assert request_options["verify"] is True
+    assert request_options["proxies"] == {}
+    import copy
+    with pytest.raises(RuntimeError, match="readonly_session_reset_requires_restart"):
+        copy.copy(reader._client.base_client.session)
     with pytest.raises(RuntimeError, match="readonly_request_rejected"):
         reader._client.base_client.session.request("POST", "https://iot.us-test-1.oci.oraclecloud.com/20250531/iotDomains/domain-id")
     with pytest.raises(RuntimeError, match="readonly_request_rejected"):
@@ -372,6 +384,7 @@ def test_client_uses_exact_auth_user_agent_and_guarded_get(monkeypatch):
 
 
 def test_expired_token_and_mismatched_response_are_blocked(monkeypatch):
+    monkeypatch.setattr(RestrictedIoTReader, "_check_files", lambda self: None)
     signer = SimpleNamespace(api_key="ST$synthetic")
     auth = SimpleNamespace(tenancy_id="tenancy-id", region="us-test-1", signer=signer, config={})
 
@@ -402,6 +415,7 @@ def test_expired_token_and_mismatched_response_are_blocked(monkeypatch):
 
 
 def test_provider_exception_is_redacted(monkeypatch):
+    monkeypatch.setattr(RestrictedIoTReader, "_check_files", lambda self: None)
     signer = SimpleNamespace(api_key="ST$synthetic")
     auth = SimpleNamespace(tenancy_id="tenancy-id", region="us-test-1", signer=signer, config={})
 
@@ -506,6 +520,8 @@ def test_real_common_sdk_and_asgi_path_uses_signed_intercepted_gets(tmp_path, mo
         )
         auth_probe = RestrictedIoTReader(policy)
         auth_probe._ensure_client()
+        with pytest.raises(RuntimeError, match="readonly_session_reset_requires_restart"):
+            auth_probe._client.base_client._reset_session(reason="synthetic parser failure")
     except BaseException:
         server.mcp.middleware[:] = original
         raise
@@ -654,7 +670,7 @@ def test_real_common_sdk_and_asgi_path_uses_signed_intercepted_gets(tmp_path, mo
             })
             expired_result = payload(expired)["result"]
             assert expired_result["isError"] is True
-            assert "credential has expired" in expired_result["content"][0]["text"]
+            assert "credential files changed" in expired_result["content"][0]["text"]
             assert token_value not in json.dumps(expired_result)
             assert expired_token not in json.dumps(expired_result)
             assert len(sent) == 9
@@ -679,3 +695,36 @@ def test_real_common_sdk_and_asgi_path_uses_signed_intercepted_gets(tmp_path, mo
         assert all(item[2] == "allowed-caller" for item in sent[4:])
     finally:
         server.mcp.middleware[:] = original
+
+
+def test_slow_reader_leaves_health_responsive_and_preserves_caller(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    app, middleware, original = make_app()
+    entered, release = threading.Event(), threading.Event()
+    callers = []
+
+    def slow_read(value):
+        callers.append(_CALLER.get())
+        entered.set()
+        assert release.wait(5)
+        return {"id": value}
+
+    monkeypatch.setattr(middleware.reader, "get_domain", slow_read)
+    try:
+        with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as executor:
+            initialize(client)
+            future = executor.submit(rpc, client, 2, "tools/call", {
+                "name": "get_iot_domain", "arguments": {"iot_domain_id": "domain-id"},
+            })
+            try:
+                assert entered.wait(2)
+                assert client.get("/healthz", headers=HEADERS).status_code == 200
+                assert not future.done()
+            finally:
+                release.set()
+            assert payload(future.result())["result"]["structuredContent"]["id"] == "domain-id"
+    finally:
+        server.mcp.middleware[:] = original
+    assert callers == ["allowed-caller"]

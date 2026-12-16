@@ -103,7 +103,7 @@ def test_data_tools_reject_invalid_endpoint_before_sending_token(monkeypatch, to
 @pytest.mark.parametrize("region", ["us-phoenix-1", "eu-frankfurt-1", "us-gov-ashburn-1"])
 def test_data_url_accepts_oci_region_formats(region):
     assert server._build_iot_data_api_url("group1", "domain1", "/rawData", region) == (
-        f"https://group1.data.iot.{region}.oci.oraclecloud.com/ords/domain1/rawData"
+        f"https://group1.data.iot.{region}.oci.oraclecloud.com/ords/domain1/20250531/rawData"
     )
 
 
@@ -197,6 +197,7 @@ def test_token_minting_rejects_untrusted_identity_host_before_sending_credential
                 "db_allowed_identity_domain_host": host,
             },
             env={
+                "OCI_IOT_ORDS_ALLOWED_IDENTITY_HOSTS": host,
                 "OCI_IOT_ORDS_CLIENT_ID": "example-client",
                 "OCI_IOT_ORDS_CLIENT_SECRET": "this-is-not-the-secret",
                 "OCI_IOT_ORDS_USERNAME": "example-user",
@@ -263,6 +264,7 @@ def test_identity_token_request_does_not_follow_redirects(monkeypatch, host):
                     "db_allowed_identity_domain_host": host,
                 },
                 env={
+                    "OCI_IOT_ORDS_ALLOWED_IDENTITY_HOSTS": host,
                     "OCI_IOT_ORDS_CLIENT_ID": "example-client",
                     "OCI_IOT_ORDS_CLIENT_SECRET": "this-is-not-the-secret",
                     "OCI_IOT_ORDS_USERNAME": "example-user",

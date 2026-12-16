@@ -395,3 +395,23 @@ def test_iot_data_region_profile_lookup_does_not_construct_signer(monkeypatch):
     monkeypatch.setattr(client.oci.signer, "Signer", lambda **kwargs: pytest.fail("signer must not be built"))
 
     assert auth.get_default_region() == "us-ashburn-1"
+
+
+def test_same_path_credential_changes_invalidate_sdk_clients(tmp_path, monkeypatch):
+    key = tmp_path / "key"
+    token = tmp_path / "token"
+    config = tmp_path / "config"
+    key.write_text("synthetic-key")
+    token.write_text("synthetic-token")
+    config.write_text(f"[DEFAULT]\nregion=us-test-1\nkey_file={key}\nsecurity_token_file={token}\n")
+    monkeypatch.setattr(auth, "build_auth_context", lambda **kw: None)
+    monkeypatch.setattr(client, "build_auth_context", lambda **kw: SimpleNamespace(config={}, signer=None))
+    monkeypatch.setattr(client.oci.iot, "IotClient", lambda *a, **kw: object())
+    client.clear_iot_client_cache()
+    first = client.get_iot_client(auth_type="security_token")
+    assert client.get_iot_client(auth_type="security_token") is first
+    for path in (key, token, config):
+        path.write_text(path.read_text() + "\n")
+        following = client.get_iot_client(auth_type="security_token")
+        assert following is not first
+        first = following

@@ -55,11 +55,15 @@ class DigitalTwinAdapterModel(BaseModel):
     )
     defined_tags: dict[str, dict[str, Any]] | None = Field(None, description="Defined tags for this resource")
 
+    iot_domain_id: str | None = None
+
     @classmethod
     def from_oci_model(cls, model: Any):
         """Create a DigitalTwinAdapterModel from an OCI digital twin adapter object."""
         return cls(
             id=getattr(model, "id"),
+            iot_domain_id=_normalize_nested_oci_value(getattr(model, "iot_domain_id", None)),
+
             name=_resource_name(model),
             description=getattr(model, "description", None),
             lifecycle_state=getattr(model, "lifecycle_state", None),
@@ -251,11 +255,17 @@ class IoTDomainModel(BaseModel):
     )
     defined_tags: dict[str, dict[str, Any]] | None = Field(None, description="Defined tags for this resource")
 
+    db_allow_listed_identity_group_names: list[str] | None = None
+    data_retention_periods_in_days: dict[str, Any] | None = None
+
     @classmethod
     def from_oci_model(cls, model: Any):
         """Create an IoTDomainModel from an OCI IotDomainSummary object."""
         return cls(
             id=getattr(model, "id"),
+            db_allow_listed_identity_group_names=_normalize_nested_oci_value(getattr(model, "db_allow_listed_identity_group_names", None)),
+            data_retention_periods_in_days=_normalize_nested_oci_value(getattr(model, "data_retention_periods_in_days", None)),
+
             name=_resource_name(model),
             description=getattr(model, "description", None),
             compartment_id=getattr(model, "compartment_id", None),
@@ -286,11 +296,17 @@ class IoTDomainGroupModel(BaseModel):
     )
     defined_tags: dict[str, dict[str, Any]] | None = Field(None, description="Defined tags for this resource")
 
+    type: str | None = None
+    db_allow_listed_vcn_ids: list[str] | None = None
+
     @classmethod
     def from_oci_model(cls, model: Any):
         """Create an IoTDomainGroupModel from an OCI IotDomainGroupSummary object."""
         return cls(
             id=getattr(model, "id"),
+            type=_normalize_nested_oci_value(getattr(model, "type", None)),
+            db_allow_listed_vcn_ids=_normalize_nested_oci_value(getattr(model, "db_allow_listed_vcn_ids", None)),
+
             name=_resource_name(model),
             description=getattr(model, "description", None),
             compartment_id=getattr(model, "compartment_id", None),
@@ -311,11 +327,25 @@ class WorkRequestModel(BaseModel):
     created_at: datetime | None = Field(None, description="Creation timestamp of the work request")
     last_updated: datetime | None = Field(None, description="Last update timestamp of the work request")
 
+    operation_type: str | None = None
+    percent_complete: float | None = None
+    resources: list[Any] | None = None
+    time_accepted: datetime | None = None
+    time_started: datetime | None = None
+    time_finished: datetime | None = None
+
     @classmethod
     def from_oci_model(cls, model: Any):
         """Create a WorkRequestModel from an OCI work request object."""
         return cls(
             id=getattr(model, "id"),
+            operation_type=_normalize_nested_oci_value(getattr(model, "operation_type", None)),
+            percent_complete=_normalize_nested_oci_value(getattr(model, "percent_complete", None)),
+            resources=_normalize_nested_oci_value(getattr(model, "resources", None)),
+            time_accepted=_normalize_nested_oci_value(getattr(model, "time_accepted", None)),
+            time_started=_normalize_nested_oci_value(getattr(model, "time_started", None)),
+            time_finished=_normalize_nested_oci_value(getattr(model, "time_finished", None)),
+
             status=getattr(model, "status", getattr(model, "lifecycle_state", None)),
             compartment_id=getattr(model, "compartment_id", None),
             created_at=_created_at(model),

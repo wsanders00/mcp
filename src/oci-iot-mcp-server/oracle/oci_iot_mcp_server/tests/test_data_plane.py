@@ -59,6 +59,7 @@ def test_mint_data_api_token_uses_password_grant_and_scope(monkeypatch, host):
     result = mint_data_api_token(
         domain_context=context,
         env={
+            "OCI_IOT_ORDS_ALLOWED_IDENTITY_HOSTS": host,
             "OCI_IOT_ORDS_CLIENT_ID": "client-id",
             "OCI_IOT_ORDS_CLIENT_SECRET": "client-secret",
             "OCI_IOT_ORDS_USERNAME": "iot.user@example.com",
@@ -89,6 +90,7 @@ def test_mint_data_api_token_requires_identity_domain_host():
                 "domain_group_short_id": "xyz987",
             },
             env={
+                "OCI_IOT_ORDS_ALLOWED_IDENTITY_HOSTS": "idcs-example.identity.oraclecloud.com",
                 "OCI_IOT_ORDS_CLIENT_ID": "client-id",
                 "OCI_IOT_ORDS_CLIENT_SECRET": "client-secret",
                 "OCI_IOT_ORDS_USERNAME": "iot.user@example.com",
@@ -125,6 +127,7 @@ def test_get_cached_data_api_token_reuses_unexpired_token(monkeypatch):
         "db_allowed_identity_domain_host": "idcs-example.identity.oraclecloud.com",
     }
     env = {
+        "OCI_IOT_ORDS_ALLOWED_IDENTITY_HOSTS": "idcs-example.identity.oraclecloud.com",
         "OCI_IOT_ORDS_CLIENT_ID": "client-id",
         "OCI_IOT_ORDS_CLIENT_SECRET": "client-secret",
         "OCI_IOT_ORDS_USERNAME": "iot.user@example.com",
@@ -174,6 +177,7 @@ def test_get_cached_data_api_token_refreshes_after_expiry(monkeypatch):
         "db_allowed_identity_domain_host": "idcs-example.identity.oraclecloud.com",
     }
     env = {
+        "OCI_IOT_ORDS_ALLOWED_IDENTITY_HOSTS": "idcs-example.identity.oraclecloud.com",
         "OCI_IOT_ORDS_CLIENT_ID": "client-id",
         "OCI_IOT_ORDS_CLIENT_SECRET": "client-secret",
         "OCI_IOT_ORDS_USERNAME": "iot.user@example.com",
@@ -214,6 +218,7 @@ def test_require_token_credentials_returns_structured_error_for_missing_env():
 def test_require_token_credentials_returns_sanitized_success_payload():
     result = require_token_credentials(
         {
+            "OCI_IOT_ORDS_ALLOWED_IDENTITY_HOSTS": "idcs-example.identity.oraclecloud.com",
             "OCI_IOT_ORDS_CLIENT_ID": "client-id",
             "OCI_IOT_ORDS_CLIENT_SECRET": "client-secret",
             "OCI_IOT_ORDS_USERNAME": "iot.user@example.com",
@@ -410,6 +415,7 @@ def test_collection_wrappers_use_expected_paths_and_filters(monkeypatch):
         "path": "/rawCommandData",
         "token": "token-123",
         "record_id": "rc-1",
+        "timeout": 30.0, "deadline": None,
     }
     assert raw == [{"id": "/rawCommandData"}]
     assert snapshot == [{"id": "/snapshotData"}]
@@ -432,3 +438,46 @@ def test_get_json_validates_endpoint_before_request(monkeypatch):
     with pytest.raises(ValueError, match="HTTPS and an OCI host"):
         data_plane._get_json(url="https://example.com/data", token="synthetic", params={})
     request.assert_not_called()
+
+
+def test_revoked_issuer_checked_before_secrets_or_cache():
+    class SecretsForbidden(dict):
+        def __getitem__(self, key):
+            raise AssertionError("Secrets must not be read")
+    with pytest.raises(DataApiTokenError, match="operator"):
+        get_cached_data_api_token(domain_context={
+            "db_allowed_identity_domain_host": "idcs-other.identity.oraclecloud.com"},
+            env=SecretsForbidden(OCI_IOT_ORDS_ALLOWED_IDENTITY_HOSTS="idcs-example.identity.oraclecloud.com"),
+            now=lambda: None)
+
+
+def test_malformed_collection_is_not_empty(monkeypatch):
+    monkeypatch.setattr(data_plane, "_get_json", lambda **kw: {"items": None})
+    with pytest.raises(DataApiTokenError, match="Malformed"):
+        list_collection_records(base_url="unused", path="/snapshotData", token="fake", params={}, target_count=1)
+
+
+def test_deadline_stops_before_dispatch(monkeypatch):
+    monkeypatch.setattr(data_plane.time, "monotonic", lambda: 10)
+    monkeypatch.setattr(data_plane, "_get_json", lambda **kw: pytest.fail("late dispatch"))
+    with pytest.raises(TimeoutError):
+        list_collection_records(base_url="unused", path="/snapshotData", token="fake", params={}, target_count=1, deadline=9)
+
+
+@pytest.mark.parametrize('page,incomplete', [
+    ({'items': [], 'hasMore': True}, True),
+    ({'items': [], 'has_more': 'maybe'}, True),
+    ({'items': [{'id': 'one'}], 'hasMore': False}, False),
+    ({'items': [{'id': 'one'}]}, True),
+])
+def test_sampling_continuation(monkeypatch, page, incomplete):
+    monkeypatch.setattr(data_plane, '_get_json', lambda **kw: page)
+    rows = list_collection_records(base_url='unused', path='/data', token='fake', params={}, target_count=1)
+    assert rows.incomplete is incomplete
+
+
+def test_multiple_issuers_cannot_share_one_credential_set():
+    result = data_plane.require_operator_trust(domain_context={
+        'db_allowed_identity_domain_host': 'idcs-example.identity.oraclecloud.com'}, env={
+        'OCI_IOT_ORDS_ALLOWED_IDENTITY_HOSTS': 'idcs-example.identity.oraclecloud.com,idcs-other.identity.oraclecloud.com'})
+    assert result['ok'] is False

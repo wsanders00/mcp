@@ -1045,7 +1045,8 @@ def test_list_all_digital_twin_relationships_records_bounds_over_returning_page(
 
     assert result["items"] == [{"id": "rel-1"}, {"id": "rel-2"}]
     assert result["count"] == 2
-    assert result["opc_next_page"] == "page-2"
+    assert result["opc_next_page"] is None
+    assert "discarded" in result["pagination_warning"]
     assert result["has_more"] is True
     assert result["truncated"] is True
 
@@ -1512,7 +1513,7 @@ def test_invoke_raw_command_returns_status_code_and_request_id(monkeypatch):
             observed.update(kwargs)
             return SimpleNamespace(status=202, headers={"opc-request-id": "opc-123"})
 
-    monkeypatch.setattr(control_plane, "get_iot_client", lambda: FakeClient())
+    monkeypatch.setattr(control_plane, "submit_raw_command", FakeClient().invoke_raw_command)
 
     result = invoke_raw_command(
         digital_twin_instance_id="twin-1",
@@ -1521,6 +1522,54 @@ def test_invoke_raw_command_returns_status_code_and_request_id(monkeypatch):
         request_data="PING",
     )
 
-    assert result == {"status_code": 202, "opc_request_id": "opc-123"}
+    assert result == {"status_code": 202, "opc_request_id": "opc-123", "accepted": True}
     assert observed["digital_twin_instance_id"] == "twin-1"
     assert observed["invoke_raw_command_details"].request_data == "PING"
+
+
+@pytest.mark.parametrize("data", [None, "broken", {}])
+def test_malformed_runtime_results_are_errors(monkeypatch, data):
+    client = SimpleNamespace(
+        list_iot_flow_runtimes=lambda **kw: SimpleNamespace(data=data, headers={}),
+        get_iot_flow_runtime=lambda **kw: SimpleNamespace(data=data, headers={}),
+    )
+    monkeypatch.setattr(control_plane, "get_iot_client", lambda: client)
+    assert not list_iot_flow_runtimes_page_record(compartment_id="c")["ok"]
+    assert not get_iot_flow_runtime_record(iot_flow_runtime_id="r")["ok"]
+
+
+def test_command_json_string_optional_payload_and_endpoint_validation():
+    assert build_invoke_raw_command_details(request_endpoint="/cmd", request_data_format="JSON", request_data='{"x":1}').request_data == {"x": 1}
+    assert build_invoke_raw_command_details(request_endpoint="/cmd", request_data_format="TEXT", request_data=None).request_data is None
+    with pytest.raises(ValueError, match="request_endpoint"):
+        build_invoke_raw_command_details(request_endpoint=" ", request_data_format="TEXT", request_data="x")
+
+
+@pytest.mark.parametrize("helper,method,scope", [
+    (control_plane.list_iot_domains_page_record, "list_iot_domains", {"compartment_id": "c"}),
+    (control_plane.list_iot_domain_groups_page_record, "list_iot_domain_groups", {"compartment_id": "c"}),
+    (control_plane.list_work_requests_page_record, "list_work_requests", {"compartment_id": "c"}),
+    (control_plane.list_work_request_errors_page_record, "list_work_request_errors", {"work_request_id": "w"}),
+    (control_plane.list_work_request_logs_page_record, "list_work_request_logs", {"work_request_id": "w"}),
+])
+def test_inventory_empty_page_preserves_continuation(monkeypatch, helper, method, scope):
+    calls = []
+    def fetch(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(data=[], headers={"Opc-Next-Page": "next", "Opc-Request-Id": "req"})
+    monkeypatch.setattr(control_plane, "get_iot_client", lambda: SimpleNamespace(**{method: fetch}))
+    result = helper(**scope, page="previous", limit=2)
+    assert result["items"] == []
+    assert result["opc_next_page"] == "next"
+    assert result["opc_request_id"] == "req"
+    assert calls == [{**scope, "page": "previous", "limit": 2}]
+
+
+def test_sdk_resource_mapping_retains_readback_fields():
+    from oci.iot.models import DigitalTwinAdapter, IotDomain, IotDomainGroup, WorkRequest
+    assert control_plane.map_digital_twin_adapter(DigitalTwinAdapter(id="a", iot_domain_id="d"))["iot_domain_id"] == "d"
+    assert control_plane.map_iot_domain(IotDomain(id="d", db_allow_listed_identity_group_names=["operators"]))["db_allow_listed_identity_group_names"] == ["operators"]
+    assert control_plane.map_iot_domain_group(IotDomainGroup(id="g", type="ENTERPRISE", db_allow_listed_vcn_ids=["vcn"]))["db_allow_listed_vcn_ids"] == ["vcn"]
+    work = control_plane.map_work_request(WorkRequest(id="w", percent_complete=25, operation_type="CREATE_IOT_DOMAIN"))
+    assert work["percent_complete"] == 25
+    assert work["operation_type"] == "CREATE_IOT_DOMAIN"

@@ -12,10 +12,13 @@ from .auth import (
 
 
 @lru_cache(maxsize=None)
-def _build_iot_client_cached(selectors: tuple[str | None, ...]):
+def _build_iot_client_cached(selectors: tuple[object, ...]):
     _, profile_name, auth_type, *_ = selectors
     auth_context = build_auth_context(profile_name=profile_name, auth_type=auth_type)
-    return oci.iot.IotClient(auth_context.config, signer=auth_context.signer)
+    result = oci.iot.IotClient(auth_context.config, signer=auth_context.signer)
+    if auth_cache_selectors(profile_name, auth_type) != selectors:
+        raise RuntimeError("OCI credential files changed during client construction; retry with current configuration.")
+    return result
 
 
 def get_iot_client(profile_name: str | None = None, auth_type: str | None = None):

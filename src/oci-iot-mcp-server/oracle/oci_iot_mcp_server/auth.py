@@ -70,7 +70,7 @@ def build_auth_context(profile_name: str | None = None, auth_type: str | None = 
     )
 
 
-def auth_cache_selectors(profile_name: str | None = None, auth_type: str | None = None) -> tuple[str | None, ...]:
+def auth_cache_selectors(profile_name: str | None = None, auth_type: str | None = None) -> tuple[object, ...]:
     """Return non-secret inputs that select a shared auth context for caching."""
     selected_type = resolved_auth_type(auth_type)
     options = _auth_options(profile_name, selected_type)
@@ -85,6 +85,7 @@ def auth_cache_selectors(profile_name: str | None = None, auth_type: str | None 
         _nonempty(os.getenv("OCI_MCP_TENANCY_ID_OVERRIDE")),
         _nonempty(os.getenv("OCI_IOT_TENANCY_ID_OVERRIDE")),
         _nonempty(os.getenv("TENANCY_ID_OVERRIDE")),
+        _credential_file_generation(options, selected_type),
     )
 
 
@@ -175,7 +176,7 @@ def resolve_shared_binding(environment_config):
         parser = configparser.ConfigParser(interpolation=None)
         parser.read_string(config_file.read_text())
         raw = parser.defaults() if profile == 'DEFAULT' else parser._sections[profile]
-        if not raw.get('security_token_file'):
+        if not raw.get('security_token_file') or not raw.get('key_file'):
             raise ValueError
         config = parser[profile]
         identity = {
@@ -228,3 +229,32 @@ def build_shared_context(identity):
         raise
     except Exception:
         raise SharedAuthError('OCI authentication unavailable; use token-mgr, then explicitly restart the service.') from None
+
+
+def _credential_file_generation(options, selected_type):
+    """Fingerprint metadata only; never retain credential contents in cache keys."""
+    from pathlib import Path
+
+    def metadata(path):
+        try:
+            info = Path(path).expanduser().stat()
+            return (str(path), info.st_dev, info.st_ino, info.st_size,
+                    info.st_mtime_ns, info.st_ctime_ns)
+        except OSError:
+            return (str(path), None)
+
+    config_file = resolve_config_file(options)
+    paths = [config_file]
+    if selected_type not in PRINCIPAL_AUTH_TYPES:
+        try:
+            config = oci.config.from_file(
+                file_location=config_file, profile_name=resolve_profile_name(options))
+            paths.extend(config[name] for name in ("key_file", "security_token_file") if config.get(name))
+        except (OSError, ValueError, oci.exceptions.ConfigFileNotFound,
+                oci.exceptions.ProfileNotFound):
+            pass  # Common remains responsible for reporting invalid credentials.
+    for name in ("OCI_MCP_DELEGATION_TOKEN_FILE", "OCI_MCP_OKE_SERVICE_ACCOUNT_TOKEN_PATH",
+                 "OCI_IOT_OKE_SERVICE_ACCOUNT_TOKEN_PATH"):
+        if os.getenv(name):
+            paths.append(os.environ[name])
+    return tuple(metadata(path) for path in paths)

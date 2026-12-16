@@ -1,5 +1,6 @@
 import base64
 import json
+from contextlib import closing
 from typing import Any, Callable, Iterator
 
 import oci
@@ -9,6 +10,8 @@ from oci.iot.models import (
     InvokeRawJsonCommandDetails,
     InvokeRawTextCommandDetails,
 )
+
+from urllib3.exceptions import HeaderParsingError
 
 from .client import get_iot_client
 from .errors import error_result
@@ -77,7 +80,11 @@ def _normalize_items(data: Any) -> list[Any]:
 
 def _map_one(method_name: str, mapper: Callable[[Any], dict], **kwargs) -> dict:
     response = getattr(get_iot_client(), method_name)(**kwargs)
-    return mapper(response.data)
+    result = mapper(response.data)
+    etag = _header_value(getattr(response, "headers", {}), "etag")
+    if etag is not None:
+        result["etag"] = etag
+    return result
 
 
 def _map_many(method_name: str, mapper: Callable[[Any], dict], **kwargs) -> list[dict]:
@@ -651,6 +658,11 @@ def list_all_digital_twin_relationships_records(
         pages_fetched += 1
         page_items = page_payload["items"]
         items.extend(page_items[:remaining])
+        opc_request_id_value = page_payload.get("opc_request_id")
+        if len(page_items) > remaining:
+            pagination_warning = "OCI returned more rows than requested; discarded rows prevent safe continuation."
+            opc_next_page = None
+            break
         opc_next_page = page_payload.get("opc_next_page")
         opc_request_id_value = page_payload.get("opc_request_id")
         if not opc_next_page:
@@ -679,15 +691,19 @@ def list_all_digital_twin_relationships_records(
         "pages_fetched": pages_fetched,
         "opc_next_page": opc_next_page,
         "opc_request_id": opc_request_id_value,
-        "has_more": bool(opc_next_page),
-        "truncated": bool(opc_next_page),
+        "has_more": bool(opc_next_page) or bool(pagination_warning),
+        "truncated": bool(opc_next_page) or bool(pagination_warning),
     }
     if pagination_warning:
         result["pagination_warning"] = pagination_warning
     return result
 
 
-def list_iot_domain_groups_records(
+def list_iot_domain_groups_records(**kwargs) -> list[dict]:
+    return list_iot_domain_groups_page_record(**kwargs)["items"]
+
+
+def list_iot_domain_groups_page_record(
     *,
     compartment_id: str,
     id: str | None = None,
@@ -699,7 +715,7 @@ def list_iot_domain_groups_records(
     sort_order: str | None = None,
     sort_by: str | None = None,
     opc_request_id: str | None = None,
-) -> list[dict]:
+) -> dict:
     kwargs = {
         "compartment_id": compartment_id,
         "id": id,
@@ -712,14 +728,18 @@ def list_iot_domain_groups_records(
         "sort_by": sort_by,
         "opc_request_id": opc_request_id,
     }
-    return _map_many(
+    return _map_page(
         "list_iot_domain_groups",
         map_iot_domain_group,
         **{key: value for key, value in kwargs.items() if value is not None},
     )
 
 
-def list_iot_domains_records(
+def list_iot_domains_records(**kwargs) -> list[dict]:
+    return list_iot_domains_page_record(**kwargs)["items"]
+
+
+def list_iot_domains_page_record(
     *,
     compartment_id: str,
     id: str | None = None,
@@ -731,7 +751,7 @@ def list_iot_domains_records(
     sort_order: str | None = None,
     sort_by: str | None = None,
     opc_request_id: str | None = None,
-) -> list[dict]:
+) -> dict:
     kwargs = {
         "compartment_id": compartment_id,
         "id": id,
@@ -744,25 +764,15 @@ def list_iot_domains_records(
         "sort_by": sort_by,
         "opc_request_id": opc_request_id,
     }
-    return _map_many(
+    return _map_page(
         "list_iot_domains",
         map_iot_domain,
         **{key: value for key, value in kwargs.items() if value is not None},
     )
 
 
-
-def _list_iot_domains_page_record(*, compartment_id: str, page: str | None = None) -> dict:
-    return _map_page(
-        "list_iot_domains", map_iot_domain,
-        **{key: value for key, value in {
-            "compartment_id": compartment_id, "page": page, "limit": 100,
-        }.items() if value is not None},
-    )
-
-
 class _IncompleteLookup(Exception):
-    def __init__(self, reason: str, pages_fetched: int, rows_fetched: int):
+    def __init__(self, reason: str, pages_fetched: int | None, rows_fetched: int):
         self.details = {"reason": reason, "pages_fetched": pages_fetched,
                         "rows_fetched": rows_fetched}
         super().__init__(reason)
@@ -795,7 +805,7 @@ def _iter_friendly_lookup_records(fetch_page: Callable[..., dict], **scope) -> I
 
 def _iter_iot_domains_for_selector(*, compartment_id: str) -> Iterator[dict]:
     return _iter_friendly_lookup_records(
-        _list_iot_domains_page_record, compartment_id=compartment_id,
+        list_iot_domains_page_record, compartment_id=compartment_id, limit=100,
     )
 
 
@@ -805,14 +815,18 @@ def _iter_twin_instances_for_selector(*, iot_domain_id: str) -> Iterator[dict]:
     )
 
 def list_work_request_errors_records(*, work_request_id: str) -> list[dict]:
-    return _map_many("list_work_request_errors", map_work_request_error, work_request_id=work_request_id)
+    return list_work_request_errors_page_record(work_request_id=work_request_id)["items"]
 
 
 def list_work_request_logs_records(*, work_request_id: str) -> list[dict]:
-    return _map_many("list_work_request_logs", map_work_request_log, work_request_id=work_request_id)
+    return list_work_request_logs_page_record(work_request_id=work_request_id)["items"]
 
 
-def list_work_requests_records(
+def list_work_requests_records(**kwargs) -> list[dict]:
+    return list_work_requests_page_record(**kwargs)["items"]
+
+
+def list_work_requests_page_record(
     *,
     compartment_id: str,
     id: str | None = None,
@@ -823,7 +837,7 @@ def list_work_requests_records(
     sort_order: str | None = None,
     sort_by: str | None = None,
     opc_request_id: str | None = None,
-) -> list[dict]:
+) -> dict:
     kwargs = {
         "compartment_id": compartment_id,
         "id": id,
@@ -835,7 +849,7 @@ def list_work_requests_records(
         "sort_by": sort_by,
         "opc_request_id": opc_request_id,
     }
-    return _map_many(
+    return _map_page(
         "list_work_requests",
         map_work_request,
         **{key: value for key, value in kwargs.items() if value is not None},
@@ -850,6 +864,7 @@ def build_invoke_raw_command_details(
     response_endpoint: str | None = None,
     request_duration: str | None = None,
     response_duration: str | None = None,
+    request_data_content_type: str | None = None,
 ):
     common = {
         "request_endpoint": request_endpoint,
@@ -857,37 +872,71 @@ def build_invoke_raw_command_details(
         "request_duration": request_duration,
         "response_duration": response_duration,
     }
+    if not isinstance(request_endpoint, str) or not request_endpoint.strip():
+        raise ValueError("request_endpoint must be a nonempty string.")
+    if not isinstance(request_data_format, str):
+        raise ValueError("request_data_format must be one of TEXT, JSON, or BINARY.")
     format_name = request_data_format.upper()
 
     if format_name == "TEXT":
-        if not isinstance(request_data, str):
+        if request_data is not None and not isinstance(request_data, str):
             raise ValueError("TEXT request_data must be a string.")
         return InvokeRawTextCommandDetails(
             **common,
-            request_data_content_type="text/plain",
+            request_data_content_type=request_data_content_type or "text/plain",
             request_data=request_data,
         )
 
     if format_name == "JSON":
-        if not isinstance(request_data, dict):
+        if isinstance(request_data, str):
+            try:
+                request_data = json.loads(request_data)
+            except ValueError:
+                raise ValueError("JSON request_data must be an object.") from None
+        if request_data is not None and not isinstance(request_data, dict):
             raise ValueError("JSON request_data must be an object.")
         return InvokeRawJsonCommandDetails(
             **common,
-            request_data_content_type="application/json",
+            request_data_content_type=request_data_content_type or "application/json",
             request_data=request_data,
         )
 
     if format_name == "BINARY":
-        if not isinstance(request_data, str):
+        if request_data is not None and not isinstance(request_data, str):
             raise ValueError("BINARY request_data must be a base64-encoded string.")
-        base64.b64decode(request_data, validate=True)
+        if request_data is not None:
+            base64.b64decode(request_data, validate=True)
         return InvokeRawBinaryCommandDetails(
             **common,
-            request_data_content_type="application/octet-stream",
+            request_data_content_type=request_data_content_type or "application/octet-stream",
             request_data=request_data,
         )
 
     raise ValueError("request_data_format must be one of TEXT, JSON, or BINARY.")
+
+
+def submit_raw_command(**kwargs):
+    """Use one private SDK session so a response failure cannot replay a command."""
+    selected = get_iot_client().base_client
+    client = oci.iot.IotClient(selected.config, signer=selected.signer)
+    with closing(client.base_client.session) as session:
+        send = session.request
+        sent = False
+
+        def send_once(*args, **options):
+            nonlocal sent
+            if sent:
+                raise RuntimeError("Command submission already attempted.")
+            sent = True
+            options["allow_redirects"] = False
+            try:
+                return send(*args, **options)
+            except HeaderParsingError:
+                # BaseClient otherwise resets the session and retries below NoneRetryStrategy.
+                raise RuntimeError("Command response could not be parsed.") from None
+
+        session.request = send_once
+        return client.invoke_raw_command(retry_strategy=oci.retry.NoneRetryStrategy(), **kwargs)
 
 
 def invoke_raw_command(
@@ -899,6 +948,8 @@ def invoke_raw_command(
     response_endpoint: str | None = None,
     request_duration: str | None = None,
     response_duration: str | None = None,
+    request_data_content_type: str | None = None,
+    opc_retry_token: str | None = None,
 ) -> dict:
     details = build_invoke_raw_command_details(
         request_endpoint=request_endpoint,
@@ -907,15 +958,18 @@ def invoke_raw_command(
         response_endpoint=response_endpoint,
         request_duration=request_duration,
         response_duration=response_duration,
+        request_data_content_type=request_data_content_type,
     )
-    response = get_iot_client().invoke_raw_command(
+    response = submit_raw_command(
         digital_twin_instance_id=digital_twin_instance_id,
         invoke_raw_command_details=details,
+        **({"opc_retry_token": opc_retry_token} if opc_retry_token is not None else {}),
     )
     headers = getattr(response, "headers", {}) or {}
     return {
         "status_code": getattr(response, "status", None),
-        "opc_request_id": headers.get("opc-request-id"),
+        "opc_request_id": getattr(response, "request_id", None) or _header_value(headers, "opc-request-id"),
+        "accepted": isinstance(getattr(response, "status", None), int) and 200 <= response.status < 300,
     }
 
 
@@ -958,11 +1012,16 @@ def list_iot_flow_runtimes_page_record(
         headers = getattr(response, "headers", {}) or {}
         next_page = _header_value(headers, "opc-next-page")
         data = response.data
-        items = data if isinstance(data, (list, tuple)) else getattr(data, "items", [])
+        items = data if isinstance(data, (list, tuple)) else getattr(data, "items", None)
+        if not isinstance(items, (list, tuple)):
+            raise TypeError("Runtime inventory was not a collection")
+        items = [oci.util.to_dict(item) for item in items]
+        if any(not isinstance(item, dict) or not item.get("id") for item in items):
+            raise TypeError("Runtime inventory contained malformed resources")
         return {
             "ok": True,
             "data": {
-                "items": [oci.util.to_dict(item) for item in items or []],
+                "items": items,
                 "opc_next_page": next_page,
                 "opc_request_id": getattr(response, "request_id", None)
                 or _header_value(headers, "opc-request-id"),
@@ -982,10 +1041,13 @@ def get_iot_flow_runtime_record(*, iot_flow_runtime_id: str, opc_request_id: str
             iot_flow_runtime_id=iot_flow_runtime_id,
             **({"opc_request_id": opc_request_id} if opc_request_id is not None else {}),
         )
+        runtime = oci.util.to_dict(response.data)
+        if not isinstance(runtime, dict) or not runtime.get("id"):
+            raise TypeError("Runtime detail was not a resource")
         return {
             "ok": True,
             "data": {
-                "runtime": oci.util.to_dict(response.data),
+                "runtime": runtime,
                 **_flow_runtime_metadata(response),
             },
         }
@@ -1011,3 +1073,29 @@ def get_iot_flow_runtime_flows_record(
         }
     except Exception as exc:
         return _flow_runtime_error("get IoT Flow Runtime flows", exc)
+
+
+def list_work_request_errors_page_record(
+    *, work_request_id: str, page: str | None = None, limit: int | None = None,
+    opc_request_id: str | None = None,
+) -> dict:
+    return _map_page(
+        "list_work_request_errors", map_work_request_error,
+        **{key: value for key, value in {
+            "work_request_id": work_request_id, "page": page, "limit": limit,
+            "opc_request_id": opc_request_id,
+        }.items() if value is not None},
+    )
+
+
+def list_work_request_logs_page_record(
+    *, work_request_id: str, page: str | None = None, limit: int | None = None,
+    opc_request_id: str | None = None,
+) -> dict:
+    return _map_page(
+        "list_work_request_logs", map_work_request_log,
+        **{key: value for key, value in {
+            "work_request_id": work_request_id, "page": page, "limit": limit,
+            "opc_request_id": opc_request_id,
+        }.items() if value is not None},
+    )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import configparser
 import contextvars
 import json
@@ -11,6 +12,7 @@ import stat
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import RLock
 from urllib.parse import quote, urlsplit
 
 import oci
@@ -45,6 +47,7 @@ class ReadPolicy:
     compartment_id: str
     model_ids: frozenset[str]
     allowed_callers: frozenset[str]
+    file_identity: tuple = ()
 
 
 def _read_private(path: Path, *, limit: int = 65536) -> bytes:
@@ -62,6 +65,18 @@ def _read_private(path: Path, *, limit: int = 65536) -> bytes:
         return content
     finally:
         os.close(fd)
+
+
+def _file_identity(paths):
+    result = []
+    for path in paths:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError("private_file_changed")
+        result.append((str(path), info.st_dev, info.st_ino, info.st_size,
+                       info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(result)
 
 
 def load_read_policy(path: Path) -> ReadPolicy:
@@ -98,6 +113,7 @@ def load_read_policy(path: Path) -> ReadPolicy:
         config_path = Path(raw["config_file"])
         if not config_path.is_absolute():
             raise ValueError
+        config_identity = _file_identity((config_path,))
         config_bytes = _read_private(config_path)
         if len(config_bytes) > 65536:
             raise ValueError
@@ -119,12 +135,16 @@ def load_read_policy(path: Path) -> ReadPolicy:
         if not key_path.is_absolute():
             raise ValueError
         _read_private(key_path, limit=1024 * 1024)
+        identity = _file_identity((config_path, token_path, key_path))
+        if identity[:1] != config_identity:
+            raise ValueError
         return ReadPolicy(
             region=raw["region"], profile=raw["profile"], config_file=config_path,
             auth_tenancy_id=raw["auth_tenancy_id"], credential_generation=raw["credential_generation"],
             iot_domain_id=raw["iot_domain_id"], iot_domain_group_id=raw["iot_domain_group_id"],
             compartment_id=raw["compartment_id"], model_ids=frozenset(raw["model_ids"]),
             allowed_callers=frozenset(raw["allowed_callers"]),
+            file_identity=identity,
         )
     except (OSError, UnicodeError, ValueError, TypeError, KeyError, configparser.Error, json.JSONDecodeError):
         raise RuntimeError("shared_readonly_configuration_invalid") from None
@@ -136,10 +156,23 @@ class RestrictedIoTReader:
     def __init__(self, policy: ReadPolicy):
         self.policy = policy
         self._client = None
+        self._lock = RLock()
         self._token_expiry = None
         self._host = f"iot.{policy.region}.oci.oraclecloud.com"
 
+    def _check_files(self):
+        if not self.policy.file_identity:
+            raise ToolError("Read-only credential file identity is unavailable; restart required.")
+        try:
+            current = _file_identity(tuple(Path(item[0]) for item in self.policy.file_identity))
+            if current != self.policy.file_identity:
+                raise ValueError
+        except (OSError, ValueError):
+            self._client = None
+            raise ToolError("Read-only credential files changed; restart required.") from None
+
     def _ensure_client(self):
+        self._check_files()
         if self._client is None:
             options = AuthOptions(
                 auth_type="security_token", config_file=str(self.policy.config_file),
@@ -178,15 +211,33 @@ class RestrictedIoTReader:
                 )
                 if not valid:
                     raise RuntimeError("readonly_request_rejected")
+                session.trust_env = False
+                session.verify = True
+                kwargs["proxies"] = {}
+                kwargs["verify"] = True
                 kwargs["allow_redirects"] = False
                 kwargs["timeout"] = (10, 20)
                 return original_request(method, url, **kwargs)
 
+            # The SDK copies sessions on connection/parser failures and certain
+            # responses. requests' copy state omits instance request overrides.
+            # Stop before that copy can enable an unguarded immediate retry.
+            class NoncopyableSession(type(session)):
+                def __copy__(self):
+                    raise RuntimeError("readonly_session_reset_requires_restart")
+
+            session.__class__ = NoncopyableSession
             session.request = guarded_request
+            self._check_files()
             self._client = client
         if self._token_expiry is None or self._token_expiry <= datetime.now(UTC):
             raise ToolError("Read-only OCI credential has expired; restart after reauthentication.")
         return self._client
+
+    def read(self, method, value):
+        """Serialize shared SDK access, including lazy credential construction."""
+        with self._lock:
+            return method(value)
 
     def get_domain(self, iot_domain_id: str):
         if iot_domain_id != self.policy.iot_domain_id:
@@ -243,12 +294,14 @@ class SharedReadOnlyMiddleware(Middleware):
             value = args["iot_domain_id"]
             if not isinstance(value, str) or value != self.policy.iot_domain_id:
                 raise ToolError("Requested resource is outside the read-only policy.")
-            return ToolResult(structured_content=self.reader.get_domain(value))
+            return ToolResult(structured_content=await asyncio.to_thread(
+                self.reader.read, self.reader.get_domain, value))
         if name == "get_digital_twin_model":
             value = args["digital_twin_model_id"]
             if not isinstance(value, str) or value not in self.policy.model_ids:
                 raise ToolError("Requested resource is outside the read-only policy.")
-            return ToolResult(structured_content=self.reader.get_model(value))
+            return ToolResult(structured_content=await asyncio.to_thread(
+                self.reader.read, self.reader.get_model, value))
         raise ToolError("Tool is not enabled in shared read-only mode.")
 
 

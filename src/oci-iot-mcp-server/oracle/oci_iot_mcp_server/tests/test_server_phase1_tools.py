@@ -175,12 +175,18 @@ def test_get_raw_command_by_request_id_wraps_detail_record(monkeypatch):
 
 
 def test_list_recent_raw_commands_for_twin_sorts_by_time_created_desc(monkeypatch):
+    from types import SimpleNamespace
+
     monkeypatch.setattr(
-        server,
-        "list_recent_raw_commands_for_twin_impl",
-        lambda **_: [
-            {"id": "rc-older", "time_created": "2026-03-26T11:59:59Z"},
-            {"id": "rc-newer", "time_created": "2026-03-26T12:00:01Z"},
+        server, "_resolve_twin_with_data_plane_access",
+        lambda **kw: ({"id": "twin"}, {"data_host": "data", "domain_short_id": "factory"},
+                      SimpleNamespace(access_token="synthetic")),
+    )
+    monkeypatch.setattr(
+        server, "list_raw_command_records",
+        lambda **kw: [
+            {"digital_twin_instance_id": "twin", "id": "rc-older", "time_created": "2026-03-26T14:00:00.1234567+02:00"},
+            {"digital_twin_instance_id": "twin", "id": "rc-newer", "time_created": "2026-03-26T12:00:00.1234568Z"},
         ],
     )
 
@@ -203,14 +209,14 @@ def test_list_recent_raw_commands_for_twin_rejects_limit_above_100():
     assert result["error"]["code"] == "invalid_input"
 
 
-def test_invoke_raw_command_and_wait_wraps_terminal_record(monkeypatch):
+def test_invoke_raw_command_and_wait_wraps_unconfirmed_record(monkeypatch):
     monkeypatch.setattr(
         server,
         "invoke_raw_command_and_wait_impl",
         lambda **_: {
             "request_id": "rc-1",
             "timed_out": False,
-            "raw_command": {"id": "rc-1", "delivery_status": "COMPLETED"},
+            "delivery": "unconfirmed",
         },
     )
 
@@ -224,7 +230,7 @@ def test_invoke_raw_command_and_wait_wraps_terminal_record(monkeypatch):
 
     assert result["ok"] is True
     assert result["data"]["request_id"] == "rc-1"
-    assert result["data"]["raw_command"]["delivery_status"] == "COMPLETED"
+    assert result["data"]["delivery"] == "unconfirmed"
 
 
 def test_invoke_raw_command_and_wait_passes_through_recoverable_error(monkeypatch):
@@ -263,7 +269,7 @@ def test_delegate_logs_and_reraises_exceptions(monkeypatch):
     with pytest.raises(RuntimeError, match="broken"):
         server._delegate("while delegating", boom)
 
-    assert logged == ["while delegating: broken"]
+    assert logged == ["while delegating"]
 
 
 def test_delegate_returns_success_result():
@@ -293,12 +299,12 @@ def test_limit_parse_window_and_sort_helpers_cover_edge_cases():
 
     assert server._limit_error(field_name="limit", value=20) is None
     assert server._limit_error(field_name="limit", value=0)["error"]["code"] == "invalid_input"
-    assert server._parse_rfc3339(None) is None
+    lower, upper = server._time_window(lower, upper)
     assert server._in_time_window(None, None, None) is True
     assert server._in_time_window(None, lower, None) is False
-    assert server._in_time_window("2026-03-26T12:01:00Z", lower, upper) is True
-    assert server._in_time_window("2026-03-26T11:59:59Z", lower, upper) is False
-    assert server._in_time_window("2026-03-26T12:05:01Z", lower, upper) is False
+    assert server._in_time_window(server.observation_time_key("2026-03-26T12:01:00Z"), lower, upper) is True
+    assert server._in_time_window(server.observation_time_key("2026-03-26T11:59:59Z"), lower, upper) is False
+    assert server._in_time_window(server.observation_time_key("2026-03-26T12:05:01Z"), lower, upper) is False
     assert [row["id"] for row in server._sort_desc(
         [
             {"id": "old", "time_created": "2026-03-26T12:00:00Z"},
@@ -323,6 +329,7 @@ def test_resolve_data_plane_access_passes_through_domain_error(monkeypatch):
 
 
 def test_resolve_data_plane_access_passes_through_missing_credentials(monkeypatch):
+    monkeypatch.setattr(server, "require_operator_trust", lambda **kw: {"ok": True})
     monkeypatch.setattr(server, "resolve_domain_context_for_tool", lambda **kwargs: {"iot_domain_id": "domain-ocid"})
     monkeypatch.setattr(
         server,
@@ -337,6 +344,7 @@ def test_resolve_data_plane_access_passes_through_missing_credentials(monkeypatc
 
 
 def test_resolve_data_plane_access_returns_error_when_token_minting_fails(monkeypatch):
+    monkeypatch.setattr(server, "require_operator_trust", lambda **kw: {"ok": True})
     monkeypatch.setattr(server, "resolve_domain_context_for_tool", lambda **kwargs: {"iot_domain_id": "domain-ocid"})
     monkeypatch.setattr(server, "require_token_credentials", lambda env: {"ok": True, "data": {}})
     monkeypatch.setattr(server, "get_cached_data_api_token", lambda **kwargs: (_ for _ in ()).throw(RuntimeError("bad token")))
@@ -348,6 +356,7 @@ def test_resolve_data_plane_access_returns_error_when_token_minting_fails(monkey
 
 
 def test_resolve_data_plane_access_returns_structured_token_mint_error(monkeypatch):
+    monkeypatch.setattr(server, "require_operator_trust", lambda **kw: {"ok": True})
     monkeypatch.setattr(server, "resolve_domain_context_for_tool", lambda **kwargs: {"iot_domain_id": "domain-ocid"})
     monkeypatch.setattr(server, "require_token_credentials", lambda env: {"ok": True, "data": {}})
     monkeypatch.setattr(
@@ -371,6 +380,7 @@ def test_resolve_data_plane_access_returns_structured_token_mint_error(monkeypat
 
 
 def test_resolve_data_plane_access_returns_domain_context_and_token(monkeypatch):
+    monkeypatch.setattr(server, "require_operator_trust", lambda **kw: {"ok": True})
     token = DataApiTokenModel(
         access_token="token-123",
         token_type="Bearer",
@@ -687,7 +697,7 @@ def test_list_recent_raw_commands_for_twin_impl_handles_errors_and_filters_rows(
     assert server.list_recent_raw_commands_for_twin_impl(
         digital_twin_instance_id="twin-1",
         since="2026-03-26T12:00:00Z",
-    )["error"]["code"] == "invalid_input"
+    )["unusable_time_count"] == 1
 
     monkeypatch.setattr(
         server,
@@ -701,7 +711,7 @@ def test_list_recent_raw_commands_for_twin_impl_handles_errors_and_filters_rows(
     assert server.list_recent_raw_commands_for_twin_impl(
         digital_twin_instance_id="twin-1",
         since="2026-03-26T11:59:00Z",
-    ) == [{"id": "rc-1", "digital_twin_instance_id": "twin-1", "time_created": "2026-03-26T12:00:00Z"}]
+    )["data"] == [{"id": "rc-1", "digital_twin_instance_id": "twin-1", "time_created": "2026-03-26T12:00:00Z"}]
 
 
 @pytest.mark.parametrize(

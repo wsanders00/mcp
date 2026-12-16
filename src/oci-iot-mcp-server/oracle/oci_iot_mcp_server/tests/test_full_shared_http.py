@@ -201,3 +201,12 @@ def test_permission_denial_remains_normal_error_without_reauthentication(synthet
     assert 'token-mgr' not in json.dumps(result)
     assert synthetic.build.call_count == 1
     synthetic.iot.delete_iot_domain.assert_called_once()
+
+
+def test_full_mode_requires_direct_key_declaration(synthetic):
+    text = synthetic.config.read_text()
+    key_line = f"key_file={synthetic.key}\n"
+    synthetic.config.write_text("[DEFAULT]\n" + key_line + text.replace(key_line, ""))
+    with pytest.raises(auth.SharedAuthError):
+        clients.initialize_shared_clients(synthetic.environment)
+    synthetic.build.assert_not_called()

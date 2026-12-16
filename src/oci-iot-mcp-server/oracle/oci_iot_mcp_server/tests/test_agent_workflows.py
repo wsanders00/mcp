@@ -33,7 +33,7 @@ def test_get_twin_platform_context_returns_related_resources(monkeypatch):
             "id": "domain-1",
             "name": "factory-a",
             "iot_domain_group_id": "group-1",
-            "device_host": "factory-a.iot.us-ashburn-1.oci.oraclecloud.com",
+            "device_host": "factory-a.device.iot.us-ashburn-1.oci.oraclecloud.com",
             "db_allowed_identity_domain_host": "idcs.example.com",
         },
     )
@@ -88,7 +88,7 @@ def test_get_twin_platform_context_includes_gateway_for_indirect_twin(monkeypatc
             "id": "domain-1",
             "name": "factory-a",
             "iot_domain_group_id": "group-1",
-            "device_host": "factory-a.iot.us-ashburn-1.oci.oraclecloud.com",
+            "device_host": "factory-a.device.iot.us-ashburn-1.oci.oraclecloud.com",
             "db_allowed_identity_domain_host": "idcs.example.com",
         },
     )
@@ -149,7 +149,7 @@ def test_get_twin_platform_context_lists_bounded_indirect_children_for_gateway(m
             "id": "domain-1",
             "name": "factory-a",
             "iot_domain_group_id": "group-1",
-            "device_host": "factory-a.iot.us-ashburn-1.oci.oraclecloud.com",
+            "device_host": "factory-a.device.iot.us-ashburn-1.oci.oraclecloud.com",
             "db_allowed_identity_domain_host": "idcs.example.com",
         },
     )
@@ -615,7 +615,7 @@ def test_resolve_twin_bundle_leaves_adapter_and_model_empty_when_absent(monkeypa
             "id": "domain-1",
             "name": "factory-a",
             "iot_domain_group_id": "group-1",
-            "device_host": "factory-a.iot.us-ashburn-1.oci.oraclecloud.com",
+            "device_host": "factory-a.device.iot.us-ashburn-1.oci.oraclecloud.com",
             "db_allowed_identity_domain_host": "idcs.example.com",
         },
     )
@@ -637,6 +637,7 @@ def test_resolve_twin_bundle_leaves_adapter_and_model_empty_when_absent(monkeypa
 
 def test_resolve_twin_bundle_with_token_returns_credentials_error(monkeypatch):
     agent_workflows = load_agent_workflows()
+    monkeypatch.setattr(agent_workflows, "require_operator_trust", lambda **_: {"ok": True})
 
     monkeypatch.setattr(
         agent_workflows,
@@ -660,6 +661,7 @@ def test_resolve_twin_bundle_with_token_returns_credentials_error(monkeypatch):
 
 def test_resolve_twin_bundle_with_token_returns_bundle_and_token(monkeypatch):
     agent_workflows = load_agent_workflows()
+    monkeypatch.setattr(agent_workflows, "require_operator_trust", lambda **_: {"ok": True})
     token = DataApiTokenModel.model_validate(
         {
             "access_token": "token-123",
@@ -694,6 +696,7 @@ def test_resolve_twin_bundle_with_token_returns_bundle_and_token(monkeypatch):
 
 def test_resolve_twin_bundle_with_token_returns_structured_token_mint_error(monkeypatch):
     agent_workflows = load_agent_workflows()
+    monkeypatch.setattr(agent_workflows, "require_operator_trust", lambda **_: {"ok": True})
 
     monkeypatch.setattr(
         agent_workflows,
@@ -746,7 +749,7 @@ def test_validate_twin_readiness_returns_resolution_error(monkeypatch):
     assert payload["error"]["code"] == "ambiguous_identifier"
 
 
-def test_validate_twin_readiness_returns_credential_error(monkeypatch):
+def test_validate_twin_readiness_does_not_read_credentials_twice(monkeypatch):
     agent_workflows = load_agent_workflows()
     token = DataApiTokenModel.model_validate(
         {
@@ -782,10 +785,10 @@ def test_validate_twin_readiness_returns_credential_error(monkeypatch):
         },
     )
 
+    monkeypatch.setattr(agent_workflows, "list_snapshot_records", lambda **_: [])
     payload = agent_workflows.validate_twin_readiness_impl(digital_twin_instance_id="twin-1")
 
-    assert payload["ok"] is False
-    assert payload["error"]["code"] == "missing_token_credentials"
+    assert payload["overall_status"] == "warning"
 
 
 def test_get_latest_twin_state_returns_resolution_error(monkeypatch):
@@ -818,3 +821,55 @@ def test_summarize_checks_reports_error_warning_and_ok():
         "status": "ok",
         "details": {},
     }
+
+
+def test_operator_trust_precedes_credentials_and_cache(monkeypatch):
+    aw = load_agent_workflows()
+    denial = {"ok": False, "error": {"code": "ords_operator_trust_required"}}
+    monkeypatch.setattr(aw, "resolve_twin_bundle", lambda **_: {"domain_context": {}})
+    monkeypatch.setattr(aw, "require_operator_trust", lambda **_: denial)
+    monkeypatch.setattr(aw, "require_token_credentials", lambda *_: pytest.fail("secret read"))
+    monkeypatch.setattr(aw, "get_cached_data_api_token", lambda **_: pytest.fail("cache read"))
+    assert aw.resolve_twin_bundle_with_token() == denial
+
+
+@pytest.mark.parametrize("adapter_model,expected", [(None, "direct-model"), ("direct-model", "direct-model"), ("other-model", None)])
+def test_direct_model_and_adapter_model_conflicts(monkeypatch, adapter_model, expected):
+    from types import SimpleNamespace
+    aw = load_agent_workflows()
+    twin = {"id": "twin", "iot_domain_id": "domain", "digital_twin_model_id": "direct-model"}
+    if adapter_model:
+        twin["digital_twin_adapter_id"] = "adapter"
+    monkeypatch.setattr(aw, "resolve_twin_for_tool", lambda **_: twin)
+    monkeypatch.setattr(aw, "get_iot_domain_record", lambda _: {"iot_domain_group_id": "group"})
+    monkeypatch.setattr(aw, "get_iot_domain_group_record", lambda _: {})
+    monkeypatch.setattr(aw, "derive_domain_context", lambda **_: SimpleNamespace(model_dump=lambda: {}))
+    monkeypatch.setattr(aw, "get_digital_twin_adapter_record", lambda _: {"digital_twin_model_id": adapter_model})
+    monkeypatch.setattr(aw, "get_digital_twin_model_record", lambda model: {"id": model})
+    result = aw.resolve_twin_bundle()
+    if expected:
+        assert result["model"]["id"] == expected
+    else:
+        assert result["error"]["code"] == "conflicting_model_ids"
+
+
+def test_latest_partial_sources_and_offset_aware_ordering(monkeypatch, latest_state_workflows):
+    from oracle.oci_iot_mcp_server.data_plane import CollectionRecords
+    aw = latest_state_workflows
+    def fail(**_):
+        raise RuntimeError("private-marker")
+    monkeypatch.setattr(aw, "list_snapshot_records", fail)
+    monkeypatch.setattr(aw, "list_historized_records", lambda **_: ["malformed"])
+    monkeypatch.setattr(aw, "list_raw_command_records", lambda **_: [
+        {"id": "later", "time_created": "2026-01-01T01:00:00+01:00"},
+        {"id": "earlier", "time_created": "2026-01-01T00:30:00+02:00"},
+    ])
+    records = CollectionRecords()
+    records.incomplete = True
+    monkeypatch.setattr(aw, "list_rejected_data_records", lambda **_: records)
+    result = aw.get_latest_twin_state_impl()
+    assert result["latest_raw_command"]["id"] == "later"
+    assert result["source_errors"]["historized"]["code"] == "malformed_data"
+    assert set(result["incomplete_sources"]) == {"snapshot", "historized", "rejected_data"}
+    assert "private-marker" not in str(result)
+    assert result["sample_limit_per_source"] == 20

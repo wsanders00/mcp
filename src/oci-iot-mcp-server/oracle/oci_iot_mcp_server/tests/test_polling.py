@@ -1,70 +1,23 @@
-from oracle.oci_iot_mcp_server.polling import (
-    wait_for_raw_command_terminal_state,
-    wait_for_snapshot_update,
-)
+import pytest
+
+from oracle.oci_iot_mcp_server.polling import command_outcome, wait_for_snapshot_update
 
 
-def test_wait_for_raw_command_terminal_state_returns_latest_record_on_timeout():
-    observed = [
-        {
-            "id": "rc-1",
-            "delivery_status": "PENDING",
-            "time_updated": "2026-03-26T12:00:01Z",
-        }
-    ]
-    ticks = iter([0.0, 1.1, 1.1])
-
-    result = wait_for_raw_command_terminal_state(
-        fetch_detail=lambda _: observed[-1],
-        record_id="rc-1",
-        timeout_seconds=1,
-        sleep=lambda _: None,
-        monotonic=lambda: next(ticks),
-    )
-
-    assert result["timed_out"] is True
-    assert result["raw_command"]["id"] == "rc-1"
+@pytest.mark.parametrize(("status", "outcome"), [
+    ("COMPLETED", "completed"), ("PENDING", "unconfirmed"), ("REFUSED", "failed"),
+    ("NOT_RESPONDED", "failed"), ("BAD_RESPONSE", "failed"), ("EXPIRED", "failed"),
+])
+def test_command_outcome_depends_on_delivery_status(status, outcome):
+    assert command_outcome(status) == outcome
 
 
-def test_wait_for_raw_command_terminal_state_returns_terminal_status_without_timeout():
-    sleeps = []
-
-    result = wait_for_raw_command_terminal_state(
-        fetch_detail=lambda _: {"id": "rc-1", "delivery_status": "COMPLETED"},
-        record_id="rc-1",
-        timeout_seconds=5,
-        sleep=lambda seconds: sleeps.append(seconds),
-        monotonic=iter([0.0]).__next__,
-    )
-
-    assert result == {
-        "timed_out": False,
-        "raw_command": {"id": "rc-1", "delivery_status": "COMPLETED"},
-    }
-    assert sleeps == []
-
-
-def test_wait_for_raw_command_terminal_state_sleeps_while_pending():
-    details = iter(
-        [
-            {"id": "rc-1", "delivery_status": "PENDING"},
-            {"id": "rc-1", "delivery_status": "REFUSED"},
-        ]
-    )
-    ticks = iter([0.0, 0.1, 0.2]).__next__
-    sleeps = []
-
-    result = wait_for_raw_command_terminal_state(
-        fetch_detail=lambda _: next(details),
-        record_id="rc-1",
-        timeout_seconds=5,
-        sleep=lambda seconds: sleeps.append(seconds),
-        monotonic=ticks,
-    )
-
-    assert result["timed_out"] is False
-    assert result["raw_command"]["delivery_status"] == "REFUSED"
-    assert sleeps == [2]
+def test_late_snapshot_is_never_reported_as_on_time():
+    assert wait_for_snapshot_update(
+        fetch_rows=lambda deadline: [{"time_observed": "2026-03-26T12:01:00Z"}],
+        since="2026-03-26T12:00:00Z", timeout_seconds=1,
+        sleep=lambda _: pytest.fail("late response must not sleep"),
+        monotonic=iter([0, 0, 1.1]).__next__,
+    ) == {"timed_out": True}
 
 
 def test_wait_for_snapshot_update_returns_first_record_after_since():
@@ -88,10 +41,10 @@ def test_wait_for_snapshot_update_returns_first_record_after_since():
             ],
         ]
     )
-    ticks = iter([0.0, 0.2, 0.4, 2.1])
+    ticks = iter([0.0, 0.2, 0.4, 0.5, 1.5, 1.6])
 
     result = wait_for_snapshot_update(
-        fetch_rows=lambda: next(rows),
+        fetch_rows=lambda deadline: next(rows),
         since="2026-03-26T12:00:00Z",
         timeout_seconds=2,
         sleep=lambda _: None,
@@ -107,11 +60,11 @@ def test_wait_for_snapshot_update_preserves_fractional_precision():
     newer = {"time_observed": "2026-03-26T12:00:00.123456789Z"}
     sleeps = []
     result = wait_for_snapshot_update(
-        fetch_rows=lambda: [equal, newer],
+        fetch_rows=lambda deadline: [equal, newer],
         since="2026-03-26T12:00:00.123456700Z",
         timeout_seconds=2,
         sleep=sleeps.append,
-        monotonic=iter([0.0, 0.2, 2.1]).__next__,
+        monotonic=iter([0.0, 0.2, 0.3]).__next__,
     )
     assert result == newer
     assert sleeps == []
@@ -131,11 +84,11 @@ def test_wait_for_snapshot_update_times_out_when_no_rows_are_newer():
             ]
         ]
     )
-    ticks = iter([0.0, 0.2, 2.1]).__next__
+    ticks = iter([0.0, 0.2, 0.3, 0.5, 2.1]).__next__
     sleeps = []
 
     result = wait_for_snapshot_update(
-        fetch_rows=lambda: next(rows),
+        fetch_rows=lambda deadline: next(rows),
         since="2026-03-26T12:00:00.123456700Z",
         timeout_seconds=2,
         sleep=lambda seconds: sleeps.append(seconds),
@@ -143,7 +96,7 @@ def test_wait_for_snapshot_update_times_out_when_no_rows_are_newer():
     )
 
     assert result == {"timed_out": True}
-    assert sleeps == [2]
+    assert sleeps == [1.5]
 
 
 def test_wait_for_snapshot_update_skips_rows_missing_time_observed():
@@ -166,10 +119,10 @@ def test_wait_for_snapshot_update_skips_rows_missing_time_observed():
             ],
         ]
     )
-    ticks = iter([0.0, 0.2, 0.4, 2.1])
+    ticks = iter([0.0, 0.2, 0.4, 0.5, 1.5, 1.6])
 
     result = wait_for_snapshot_update(
-        fetch_rows=lambda: next(rows),
+        fetch_rows=lambda deadline: next(rows),
         since="2026-03-26T12:00:00Z",
         timeout_seconds=2,
         sleep=lambda _: None,

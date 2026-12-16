@@ -82,9 +82,8 @@ deferral is a separate gate. Fixture target handles are bound to both caller and
 MCP session. Synthetic BOAT targets share a fake auth context, while the normal
 fixture has another. Startup/listing performs no fake renewal or account work.
 
-FastMCP 3.4.5 lacks a supported external session-removal API. This fixture caps
-successful initializations for the process lifetime (default 32); expiry/DELETE
-revoke access but do not recycle those slots. Restart permits new sessions and
+The fixture caps successful initializations for the process lifetime (default 32).
+Expiry and DELETE revoke access without recycling slots. Restart permits new sessions and
 invalidates previous handles. This remains fixture-only behavior.
 
 ## Shared cloud-disabled catalog

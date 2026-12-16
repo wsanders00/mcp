@@ -29,26 +29,12 @@ def observation_time_key(value: object) -> tuple[datetime, str] | None:
     return instant, (fraction or "").rstrip("0")
 
 
-def wait_for_raw_command_terminal_state(
-    *,
-    fetch_detail,
-    record_id: str,
-    timeout_seconds: int,
-    sleep,
-    monotonic,
-) -> dict:
-    deadline = monotonic() + timeout_seconds
-    latest = None
-    while True:
-        latest = fetch_detail(record_id)
-        status = latest["delivery_status"]
-        if status in RAW_COMMAND_TERMINAL_SUCCESS | RAW_COMMAND_TERMINAL_FAILURE:
-            return {"timed_out": False, "raw_command": latest}
-        if monotonic() >= deadline:
-            break
-        sleep(2)
-
-    return {"timed_out": True, "raw_command": latest}
+def command_outcome(status: str) -> str:
+    if status in RAW_COMMAND_TERMINAL_SUCCESS:
+        return "completed"
+    if status in RAW_COMMAND_TERMINAL_FAILURE:
+        return "failed"
+    return "unconfirmed"
 
 
 def wait_for_snapshot_update(
@@ -59,16 +45,21 @@ def wait_for_snapshot_update(
     sleep,
     monotonic,
 ) -> dict:
-    deadline = monotonic() + timeout_seconds
     observed_after = observation_time_key(since)
     if observed_after is None:
         raise ValueError("since must be an RFC 3339 timestamp")
+    deadline = monotonic() + timeout_seconds
     while monotonic() < deadline:
-        rows = fetch_rows()
+        rows = fetch_rows(deadline)
+        if monotonic() >= deadline:
+            break
         for row in rows:
             observed_time = observation_time_key(row.get("time_observed"))
             if observed_time is not None and observed_time > observed_after:
                 return row
-        sleep(2)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(2, remaining))
 
     return {"timed_out": True}

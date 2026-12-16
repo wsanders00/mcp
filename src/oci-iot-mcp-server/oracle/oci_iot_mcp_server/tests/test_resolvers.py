@@ -495,3 +495,31 @@ def test_direct_twin_missing_name_retains_single_page_matching(monkeypatch, name
                 {"id": "same", "display_name": name}, {"id": "same", "display_name": name}]
     assert len(calls) == 1
     assert calls[0] == {"iot_domain_id": "scope", "limit": 1000}
+
+
+def test_short_id_reads_deduplicated_sdk_summary_details(monkeypatch):
+    from oci.iot.models import IotDomainSummary
+
+    _install_pages(monkeypatch, [([IotDomainSummary(id="a")], "next"),
+                                 ([IotDomainSummary(id="a"), IotDomainSummary(id="b")], None)])
+    calls = []
+    def detail(id):
+        calls.append(id)
+        return {"id": id, "device_host": ("short" if id == "b" else "other") + ".example.test"}
+    monkeypatch.setattr(resolvers, "get_iot_domain_record", detail)
+    assert resolve_domain_selector(compartment_id="c", domain_short_id="short")["data"]["id"] == "b"
+    assert calls == ["a", "b"]
+
+
+def test_write_friendly_selector_rejects_conflicting_domain_before_twin_read(monkeypatch):
+    monkeypatch.setattr(resolvers, "get_iot_domain_record", lambda id: {"id": id, "name": "actual"})
+    monkeypatch.setattr(resolvers, "resolve_twin_selector", lambda **kw: pytest.fail("twin lookup should not run"))
+    result = resolve_twin_for_tool(digital_twin_instance_name="twin", iot_domain_id="domain", iot_domain_display_name="other", for_write=True)
+    assert not result["ok"]
+
+
+def test_short_id_missing_detail_prevents_false_negative(monkeypatch):
+    _install_pages(monkeypatch, [([SimpleNamespace(id="domain")], None)])
+    monkeypatch.setattr(resolvers, "get_iot_domain_record", lambda id: {"id": id})
+    result = resolve_domain_selector(compartment_id="c", domain_short_id="missing")
+    assert result["error"]["code"] == "incomplete_lookup"

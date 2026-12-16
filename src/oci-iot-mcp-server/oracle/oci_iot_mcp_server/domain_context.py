@@ -1,3 +1,6 @@
+import os
+import re
+
 from .control_plane import get_iot_domain_group_record, get_iot_domain_record
 from .errors import error_result, invalid_input_error
 from .resolvers import resolve_domain_selector, resolve_twin_for_tool
@@ -9,7 +12,10 @@ def _first_label(host: str) -> str:
 
 
 def _parse_region(host: str) -> str:
-    return host.split(".iot.", 1)[1].split(".oci.oraclecloud.com", 1)[0]
+    match = re.fullmatch(r"[a-z0-9-]+\.(?:device|data)\.iot\.([a-z]{2}(?:-[a-z0-9]+)+-[1-9][0-9]*)\.oci\.oraclecloud\.com", host)
+    if not match:
+        raise ValueError("Invalid IoT service host.")
+    return match.group(1)
 
 
 def derive_domain_context(*, iot_domain: dict, iot_domain_group: dict) -> DomainContextModel:
@@ -41,6 +47,7 @@ def resolve_domain_context_for_tool(
     compartment_id: str | None = None,
     digital_twin_instance_id: str | None = None,
     digital_twin_instance_name: str | None = None,
+    include_readiness: bool = True,
 ) -> dict:
     if digital_twin_instance_id or digital_twin_instance_name:
         twin = resolve_twin_for_tool(
@@ -91,7 +98,27 @@ def resolve_domain_context_for_tool(
         )
 
     iot_domain_group = get_iot_domain_group_record(group_id)
-    return derive_domain_context(
+    result = derive_domain_context(
         iot_domain=iot_domain,
         iot_domain_group=iot_domain_group,
     ).model_dump()
+
+    if not include_readiness:
+        return result
+
+    from .data_plane import ORDS_CREDENTIAL_NAMES, require_operator_trust
+
+    trust = require_operator_trust(domain_context=result, env=os.environ)
+    if not trust["ok"]:
+        error = trust["error"]
+        state = error["details"].get("state", error["code"])
+        next_step = error.get("retry_hint", "Ask the operator to configure a valid Oracle IAM host on the IoT domain.")
+    else:
+        if all(os.environ.get(name) for name in ORDS_CREDENTIAL_NAMES):
+            state = "configured_untested"
+            next_step = "Try an authorized history read to test access."
+        else:
+            state = "missing_token_credentials"
+            next_step = "Supply the four ORDS credentials in the approved launch configuration and restart."
+    result["ords_readiness"] = {"state": state, "next_step": next_step}
+    return result
