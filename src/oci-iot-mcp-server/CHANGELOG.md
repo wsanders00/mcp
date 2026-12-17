@@ -35,7 +35,7 @@
 
 - Clarify which instance reader to use for a complete model lookup and how to follow its continuation token.
 
-- Direct current telemetry lookups to twin content with metadata and explain how to report missing readings and observation times.
+- Direct current telemetry lookups to twin content with metadata and explain how to report missing readings and observation times. The twin content tool now gives that guidance directly and distinguishes last heard from observation time.
 
 - Document the immutable Moon lock and repository setup for development.
 

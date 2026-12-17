@@ -842,7 +842,13 @@ def get_digital_twin_instance(
     )
 
 @tool(
-    description="Retrieves the content of a specific digital twin instance by its identifier."
+    description=(
+        "Retrieves the content of a specific digital twin instance by its identifier. "
+        "For latest or current telemetry readings, set should_include_metadata=true. "
+        "Report each measured value with its own observation time, such as a modeled sample's observedAt "
+        "or the property's _metadata.<property>.timeObserved. "
+        "Report missing readings or observation times as unavailable. Keep timeLastHeard separate."
+    )
 )
 def get_digital_twin_instance_content(
     digital_twin_instance_id: Annotated[str, "The digital twin instance identifier"],
