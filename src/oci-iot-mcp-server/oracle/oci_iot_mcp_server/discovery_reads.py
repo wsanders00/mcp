@@ -11,6 +11,9 @@ from collections.abc import Callable, Mapping
 from oci.exceptions import ServiceError
 from oci.retry import NoneRetryStrategy
 
+from . import discovery_timing as timing
+from .discovery_content import ReadStop, is_timeout
+
 _FIELDS = (
     "id",
     "iot_domain_id",
@@ -49,6 +52,13 @@ class DiscoveryReads:
         self._blocked = set()
         self._rows = 0
         self._halted = None
+        self.disputed_edges = set()
+        self._edges = {}
+        self._content_attempted = False
+
+    @property
+    def denied(self):
+        return self._halted in ("access_denied", "binding_changed")
 
     def _mark_partial(self, reason):
         self.complete = False
@@ -67,30 +77,50 @@ class DiscoveryReads:
         if time.monotonic() - self._started >= 15:
             self._issue("deadline")
             return None
-        self.calls += 1
         try:
-            # Explicit dispatch prevents caller-controlled SDK method names.
-            methods = {
-                "models": "list_digital_twin_models",
-                "twins": "list_digital_twin_instances",
-                "relationships": "list_digital_twin_relationships",
-                "spec": "get_digital_twin_model_spec",
-                "adapters": "list_digital_twin_adapters",
-                "content": "get_digital_twin_instance_content",
-            }
-            return getattr(self._client, methods[operation])(retry_strategy=NoneRetryStrategy(), **kwargs)
-        except ServiceError as error:
-            if error.status == 429:
-                self._halted = "rate_limited"
-            elif error.status in (401, 403):
-                self._halted = "access_denied"
-            self._issue(self._halted or "read_failed")
+            timing.check()
+        except ReadStop as error:
+            self._halted = error.reason
+            self._issue(self._halted)
             return None
-        except Exception:
-            self._issue("read_failed")
+        methods = {
+            "models": "list_digital_twin_models",
+            "twins": "list_digital_twin_instances",
+            "relationships": "list_digital_twin_relationships",
+            "spec": "get_digital_twin_model_spec",
+            "adapters": "list_digital_twin_adapters",
+            "content": "get_digital_twin_instance_content",
+        }
+        self.calls += 1
+        with timing.Operation(operation) as metric:
+            try:
+                response = getattr(self._client, methods[operation])(
+                    retry_strategy=NoneRetryStrategy(), **kwargs
+                )
+                timing.phase("sdk_return")
+                timing.check()
+                return response
+            except ReadStop as error:
+                reason = error.reason
+            except ServiceError as error:
+                reason = {401: "access_denied", 403: "access_denied", 429: "rate_limited"}.get(
+                    error.status, "read_failed"
+                )
+            except Exception as error:
+                reason = "content_timeout" if operation == "content" and is_timeout(error) else "read_failed"
+            if reason in (
+                "access_denied",
+                "binding_changed",
+                "cancelled",
+                "rate_limited",
+                "redirect_refused",
+            ):
+                self._halted = reason
+            metric.reason = reason
+            self._issue(reason)
             return None
 
-    def _list(self, operation, filters, *, preview=False):
+    def _list(self, operation, filters, *, preview=False, visit=None):
         self.complete = True
         if any(not isinstance(v, str) or not v or len(v) > 2048 for v in filters.values()):
             self._issue("invalid_selector")
@@ -128,6 +158,8 @@ class DiscoveryReads:
                 if any(not isinstance(v, str) or len(v) > 2048 for v in record.values()):
                     self._issue("invalid_record")
                     blocked.add(identifier)
+                    if visit:
+                        self.disputed_edges.add(identifier)
                     found.pop(identifier, None)
                     continue
                 if operation == "twins" and (gateways := _field(item, "gateways")) is not None:
@@ -160,8 +192,29 @@ class DiscoveryReads:
                 if identifier in found and found[identifier] != record:
                     self._issue("conflicting_record")
                     blocked.add(identifier)
+                if visit:
+                    if identifier in self._edges and self._edges[identifier] != record:
+                        self._issue("conflicting_record")
+                        blocked.add(identifier)
+                    if identifier in blocked:
+                        self.disputed_edges.add(identifier)
+                    if identifier in self.disputed_edges:
+                        found.pop(identifier, None)
+                        continue
+                    self._edges[identifier] = record
                 if valid and identifier not in blocked:
+                    fresh = identifier not in found
                     found[identifier] = record
+                    if visit and fresh:
+                        # Endpoint lookups have their own pagination and completeness.
+                        page_complete = self.complete
+                        try:
+                            proceed = visit(record)
+                        finally:
+                            self.complete = page_complete
+                        if proceed is False or self._halted:
+                            self.complete = False
+                            return list(found.values())
                 else:
                     found.pop(identifier, None)
             headers = _field(response, "headers")
@@ -232,18 +285,22 @@ class DiscoveryReads:
         if not self._verified_twin or self._verified_twin != twin_id:
             self._issue("unverified_twin")
             return None
+        if self._content_attempted:
+            self._issue("content_limit")
+            return None
+        self._content_attempted = True
         response = self._call("content", digital_twin_instance_id=twin_id, should_include_metadata=True)
         data = _field(response, "data")
         if response is not None and not isinstance(data, dict):
             self._issue("invalid_content")
         return data if isinstance(data, dict) else None
 
-    def relationships(self, twin_id: str, direction: str):
+    def relationships(self, twin_id: str, direction: str, *, visit=None):
         if direction not in ("in", "out"):
             self._issue("invalid_direction")
             return []
         key = "source_digital_twin_instance_id" if direction == "out" else "target_digital_twin_instance_id"
-        return self._list("relationships", {key: twin_id})
+        return self._list("relationships", {key: twin_id}, visit=visit)
 
     def spec(self, model_id: str):
         if model_id not in self._models or model_id in self._blocked:

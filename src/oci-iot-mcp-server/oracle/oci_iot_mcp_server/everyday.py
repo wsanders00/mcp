@@ -25,6 +25,11 @@ class Everyday:
             self.gaps.append(reason)
 
     def _result(self, items, **extra):
+        if "access_denied" in self.gaps or "binding_changed" in self.gaps:
+            # Never return earlier rows, identities or ambiguity after losing authorization.
+            return dict(
+                items=[], count=0, coverage="partial", gaps=["access_denied"], truncated=False, narrowing=None
+            )
         truncated = len(items) > 40 or "gateway_limit" in self.gaps or "output_limit" in self.gaps
         items = items[:40]
         while len(json.dumps(items, allow_nan=False).encode()) > 32768:
@@ -154,18 +159,31 @@ class Everyday:
         if not description["capabilities"]:
             self._issue("no_modeled_readings")
             return self._result([], twin=self._identity(twin), model=self._identity(model))
-        content = self.reads.content(twin["id"])
-        if not isinstance(content, dict):
-            self._issue("missing_content")
-            return self._result([], twin=self._identity(twin))
-        items = []
+        eligible = []
         for fact in description["capabilities"]:
             schema = fact["schema"]
             if isinstance(schema, dict) and schema.get("@type") == "Object":
                 fields = {f["name"]: f["schema"] for f in schema.get("fields", [])}
+                if len(fields) != len(schema.get("fields", [])):
+                    self._issue("invalid_schema_field")
+                    continue
                 schema = fields.get("value") if fields.get("observedAt") == "dateTime" else None
-            if schema not in ("double", "float", "integer", "long", "boolean"):
-                continue
+            if schema in ("double", "float", "integer", "long", "boolean"):
+                eligible.append((fact, schema))
+        identity = dict(twin=self._identity(twin), model=self._identity(model))
+        if not eligible:
+            self._issue("no_supported_measurements")
+            return self._result([], **identity)
+        content = self.reads.content(twin["id"])
+        if not isinstance(content, dict):
+            if not self.gaps:
+                self._issue("missing_content")
+            return self._result([], **identity)
+        if not content:
+            self._issue("empty_content")
+            return self._result([], **identity)
+        items = []
+        for fact, schema in eligible:
             path = fact["path"]
             value = self._path(content, path)
             observed = None
@@ -207,9 +225,7 @@ class Everyday:
                     declared_by=fact["declared_by"],
                 )
             )
-        if not items:
-            self._issue("no_supported_measurements")
-        return self._result(items, twin=self._identity(twin), model=self._identity(model))
+        return self._result(items, **identity)
 
     @staticmethod
     def _path(content, path):

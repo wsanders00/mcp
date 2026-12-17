@@ -7,9 +7,9 @@ https://oss.oracle.com/licenses/upl.
 """Opt-in, single-domain stdio registry. No management tools are mounted here."""
 
 import asyncio
-import logging
 import re
 import threading
+import time
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
@@ -20,7 +20,9 @@ from fastmcp.server.middleware import Middleware
 from mcp_types import ToolAnnotations
 from pydantic import Field
 
+from . import discovery_timing as timing
 from .auth import auth_cache_selectors, build_auth_context
+from .discovery_content import ReadStop, guard_response
 from .discovery_dtdl import valid_dtmi
 from .discovery_graph import Direction, DiscoveryGraph, DiscoveryResult, safe_label, valid_identifier
 
@@ -55,6 +57,17 @@ def discovery_client(*, everyday=False):
     request = session.request
     endpoint = urlsplit(base.endpoint)
 
+    # Count dispatches after signing, separately from SDK operations.
+    if hasattr(session, "send"):
+        send = session.send
+
+        def dispatch(prepared, **options):
+            timing.check()
+            timing.phase("send")
+            return send(prepared, **options)
+
+        session.send = dispatch
+
     def read(method, url, **options):
         target = urlsplit(url)
         if (
@@ -68,8 +81,28 @@ def discovery_client(*, everyday=False):
             or not (_PATH.fullmatch(target.path) or (everyday and _EVERYDAY_PATH.fullmatch(target.path)))
         ):
             raise RuntimeError("Unexpected discovery destination.")
-        options.update(allow_redirects=False, verify=True, proxies={}, timeout=(3, 5))
-        return request(method, url, **options)
+        content = target.path.endswith("/content")
+        started = time.monotonic()
+
+        def checkpoint():
+            timing.check_cancelled()
+            if content and time.monotonic() - started >= 15:
+                raise ReadStop("content_timeout")
+
+        def inspect(response, **_):
+            # A redirect body can be consumed even with redirect following disabled.
+            # Inspect headers before redirect preparation or SDK deserialization.
+            return guard_response(response, content=content, checkpoint=checkpoint, phase=timing.phase)
+
+        options.update(
+            allow_redirects=False, verify=True, proxies={}, timeout=(3, 5), hooks={"response": inspect}
+        )
+        if content:
+            options["headers"] = {**options.get("headers", {}), "Accept-Encoding": "identity"}
+            options["stream"] = True
+        result = request(method, url, **options)
+        timing.phase("validated" if content else "body")
+        return result
 
     def stop_reset(*args, **kwargs):
         # The SDK may otherwise replace the guarded session and retry below NoneRetryStrategy.
@@ -158,33 +191,35 @@ def build_discovery(domain_id: str, *, client_factory=None, everyday=False) -> F
             raise ToolError("A discovery request is already running.")
         cancelled = threading.Event()
 
-        def search():
-            nonlocal client
-            try:
-                if selection is not None and auth_cache_selectors() != selection:
-                    raise RuntimeError("Changed selection")
-                if client is None:
-                    client = client_factory() if client_factory else discovery_client(everyday=everyday)
-                if selection is not None and auth_cache_selectors() != selection:
-                    raise RuntimeError("Changed selection")
-                if everyday and mode in ("inventory", "readings", "diagnostics"):
-                    from .everyday import Everyday
+        call = timing.Call(mode, cancelled, lambda: selection is None or auth_cache_selectors() == selection)
 
-                    reader = Everyday(client, domain_id, cancelled)
-                    return {
-                        "inventory": reader.inventory,
-                        "readings": reader.readings,
-                        "diagnostics": reader.diagnostics,
-                    }[mode](**selectors)
-                graph = DiscoveryGraph(client, domain_id, direction, depth, cancelled)
-                result = graph.model(**selectors) if mode == "model" else graph.trace(**selectors)
-                logging.getLogger(__name__).info(
-                    "Discovery %s status=%s calls=%d",
-                    mode,
-                    result.status,
-                    result.coverage.sdk_calls,
-                )
-                return result
+        def resolve():
+            nonlocal client
+            call.check()
+            if client is None:
+                client = client_factory() if client_factory else discovery_client(everyday=everyday)
+            call.check()
+            if everyday and mode in ("inventory", "readings", "diagnostics"):
+                from .everyday import Everyday
+
+                reader = Everyday(client, domain_id, cancelled)
+                return {
+                    "inventory": reader.inventory,
+                    "readings": reader.readings,
+                    "diagnostics": reader.diagnostics,
+                }[mode](**selectors)
+            graph = DiscoveryGraph(client, domain_id, direction, depth, cancelled)
+            return graph.model(**selectors) if mode == "model" else graph.trace(**selectors)
+
+        def search():
+            try:
+                with call:
+                    result = resolve()
+                    call.check()
+                    call.outcome = (
+                        result.status if isinstance(result, DiscoveryResult) else result["coverage"]
+                    )
+                    return result
             except Exception:
                 raise ToolError(
                     "Discovery unavailable. Verify access and restart after credential changes."

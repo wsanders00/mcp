@@ -148,3 +148,32 @@ def test_unknown_model_does_not_trigger_a_content_read(everyday):
     result = everyday.readings(twin_id="t")
     assert result["coverage"] == "partial" and "missing_definition" in result["gaps"]
     everyday.reads.content.assert_not_called()
+
+
+def test_no_content_for_unprojectable_capabilities(everyday):
+    everyday.reads.spec.return_value["contents"] = [
+        {"name": "label", "@type": "Property", "schema": "string"}
+    ]
+    result = everyday.readings(twin_name="Sensor")
+    everyday.reads.content.assert_not_called()
+    assert result["gaps"] == ["no_supported_measurements"]
+
+
+def test_empty_content_is_distinct_from_an_unavailable_read(everyday):
+    everyday.reads.content.return_value = {}
+    result = everyday.readings(twin_name="Sensor")
+    assert result["count"] == 0 and result["gaps"] == ["empty_content"]
+    assert result["model"]["id"] == "m" and result["twin"]["id"] == "t"
+
+
+def test_zero_and_false_missing_timestamp(everyday):
+    everyday.reads.content.return_value = {
+        "temperature": 0,
+        "enabled": False,
+        "_metadata": {"enabled": {"timeObserved": "2026-12-01T10:00:00Z"}},
+    }
+    result = everyday.readings(twin_id="t")
+    first, second = result["items"]
+    assert type(first["value"]) is int and first["value"] == 0 and first["observed_at"] is None
+    assert second["value"] is False and second["observed_at"] == "2026-12-01T10:00:00Z"
+    assert result["gaps"] == ["missing_timestamp"]

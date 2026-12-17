@@ -142,7 +142,12 @@ def test_service_denials_and_throttling_stop_followup_reads():
         ]
         result = Everyday(client, "domain").inventory("twins")
         assert result["coverage"] == "partial" and reason in result["gaps"]
-        assert result["count"] == 1 and "SECRET" not in str(result)
+        assert "SECRET" not in str(result)
+        if status in (401, 403):
+            assert result["count"] == 0 and result["items"] == []
+            assert "verified" not in str(result) and "ambiguous" not in result
+        else:
+            assert result["count"] == 1
         assert client.list_digital_twin_instances.call_count == 2
         client.list_digital_twin_models.assert_not_called()
         if status == 429:

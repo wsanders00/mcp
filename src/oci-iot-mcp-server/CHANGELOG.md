@@ -47,6 +47,9 @@
 
 ### Fixed
 
+- Verify configured twin links before resolving DTDL details. Keep search and definition coverage separate when reads are slow. Suppress earlier evidence on access loss and report restricted read timing without identifiers.
+- Limit modeled readings to one bounded content request. Distinguish timeouts, invalid or empty content and missing observation times. Existing tool names, selectors and retry settings are unchanged.
+
 - Use the dated Data API routes for direct reads. Order records by full-precision instants, enforce polling budgets, bound inventory scans and resolve short IDs from domain details.
 - Validate data-access settings and raw command formats before mutation. Preserve accepted submissions across failed searches and prevent automatic command replay.
 

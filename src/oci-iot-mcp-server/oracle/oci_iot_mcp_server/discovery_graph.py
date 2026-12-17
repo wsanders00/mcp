@@ -8,12 +8,14 @@ https://oss.oracle.com/licenses/upl.
 
 from collections import deque
 import hashlib
+import json
 import re
 import unicodedata
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from . import discovery_timing as timing
 from .discovery_dtdl import describe_model, valid_dtmi
 from .discovery_reads import DiscoveryReads
 
@@ -77,6 +79,7 @@ class DiscoveryGraph:
         self._incomplete = set()
         self._node_index = {}
         self._edges = set()
+        self._twins = {}
 
     def _problem(self, reason):
         coverage = self.result.coverage
@@ -127,6 +130,11 @@ class DiscoveryGraph:
 
             def issue(reason):
                 self._incomplete.add(dtmi)
+                if reason == "missing_definition" and any(
+                    r in self.result.coverage.reasons
+                    for r in ("deadline", "operation_limit", "spec_limit", "rate_limited", "cancelled")
+                ):
+                    reason = "definition_unavailable"
                 self._problem(reason)
 
             facts = describe_model(dtmi, self._load_spec, issue)
@@ -165,28 +173,27 @@ class DiscoveryGraph:
             if len(self.result.nodes) >= MAX_NODES:
                 self._problem("node_limit")
                 return None
-            uri = self._model_for_twin(twin)
-            self._semantic = False
-            node = {"id": identifier, "label": safe_label(twin.get("display_name")), "model": uri}
+            self._twins[identifier] = twin
+            node = {"id": identifier, "label": safe_label(twin.get("display_name")), "model": None}
             self._node_index[identifier] = node
             self.result.nodes.append(node)
         return self._node_index[identifier]
 
     def _verify(self, source, target, path):
         src, dst = source["model"], target["model"]
-        if not src:
+        if not src or src not in self._facts or src in self._incomplete:
             return "unknown"
         declaration = next((r for r in self._facts[src]["relationships"] if r["path"] == path), None)
         if not declaration:
-            return "unknown" if src in self._incomplete else "undeclared"
+            return "undeclared"
         expected = declaration["target"]
         if not expected:
-            return "unknown" if src in self._incomplete else "unconstrained"
-        if not dst:
+            return "unconstrained"
+        if not dst or dst not in self._facts or dst in self._incomplete:
             return "unknown"
         if expected == dst or expected in self._facts[dst]["ancestors"]:
             return "compatible"
-        return "unknown" if dst in self._incomplete else "target_mismatch"
+        return "target_mismatch"
 
     def _follow(self, current, row, direction):
         key, path = row["id"], row.get("content_path")
@@ -208,10 +215,15 @@ class DiscoveryGraph:
                 self._problem("node_limit")
                 return None
             matches = self.reads.twins(id=other)
-            if not self.reads.complete or len(matches) != 1 or not self._node(matches[0]):
+            if (
+                not self.reads.complete
+                or len(matches) != 1
+                or matches[0].get("id") != other
+                or not self._node(matches[0])
+            ):
                 self._problem("unverified_endpoint")
                 return None
-        check = self._verify(self._node_index[src], self._node_index[dst], path)
+        check = "unknown"
         self.result.edges.append(
             {
                 "id": key,
@@ -223,6 +235,7 @@ class DiscoveryGraph:
             }
         )
         self._edges.add(key)
+        timing.mark_edge(self.result.edges[-1])
         return other
 
     def trace(self, *, twin_name=None, twin_id=None):
@@ -230,16 +243,56 @@ class DiscoveryGraph:
         if root and self._node(root):
             self.result.root = root["id"]
             self._walk(root["id"], self._twin_steps)
+            self._prune()
+            self._semantic = True
+            self.result.coverage.definitions = "complete"
+            for node in self.result.nodes:
+                node["model"] = self._model_for_twin(self._twins[node["id"]])
+            for edge in self.result.edges:
+                edge["declaration"] = self._verify(
+                    self._node_index[edge["source"]], self._node_index[edge["target"]], edge["path"]
+                )
+            self._semantic = False
             self.result.models = list(self._facts.values())
-        return self._finish()
+        result = self._finish()
+        timing.retained_edges(result.edges)
+        return result
+
+    def _prune(self):
+        """Keep only undisputed paths reachable within the requested scope."""
+        edges = [e for e in self.result.edges if e["id"] not in self.reads.disputed_edges]
+        reached = {self.result.root}
+        retained = set()
+        frontier = {self.result.root}
+        for _ in range(self.result.depth):
+            following = set()
+            for e in edges:
+                src, dst = e["source"], e["target"]
+                if (self.result.direction in ("out", "both") and src in frontier) or (
+                    self.result.direction in ("in", "both") and dst in frontier
+                ):
+                    retained.add(e["id"])
+                    following.update((src, dst))
+            frontier = following - reached
+            reached.update(following)
+        self.result.edges = [e for e in edges if e["id"] in retained]
+        self.result.nodes = [n for n in self.result.nodes if n["id"] in reached]
+        self._node_index = {n["id"]: n for n in self.result.nodes}
 
     def _twin_steps(self, current, direction):
-        for row in self.reads.relationships(current, direction):
+        confirmed = []
+
+        def visit(row):
             if len(self._edges) >= MAX_EDGES:
                 self._problem("edge_limit")
-                return
+                return False
             if other := self._follow(current, row, direction):
-                yield other
+                confirmed.append((row["id"], other))
+            return True
+
+        rows = self.reads.relationships(current, direction, visit=visit)
+        valid = {row["id"] for row in rows}
+        yield from (other for key, other in confirmed if key in valid)
 
     def _walk(self, root, steps):
         direction = self.result.direction
@@ -320,6 +373,18 @@ class DiscoveryGraph:
     def _finish(self):
         result = self.result
         result.coverage.sdk_calls = self.reads.calls
+        if self.reads.denied:
+            result.root = None
+            result.candidates.clear()
+            result.nodes.clear()
+            result.edges.clear()
+            result.models.clear()
+            result.status = "unavailable"
+            result.coverage.search = "failed"
+            result.coverage.definitions = "partial"
+            result.coverage.reasons = ["access_denied"]
+            result.next_action = "Restore access before requesting discovery."
+            return result
         if result.coverage.reasons and result.status == "ok":
             result.status = "partial"
         if result.status == "partial":
@@ -327,14 +392,21 @@ class DiscoveryGraph:
         if "rate_limited" in result.coverage.reasons:
             result.next_action = "Wait before requesting a narrower search. Do not infer absence."
         # Enforce the serialized projection cap while keeping structural evidence.
-        if len(result.model_dump_json().encode()) > 65536:
+        if len(json.dumps(result.model_dump()).encode()) > 65536:
             result.models.clear()
             result.coverage.definitions = "partial"
-            self._problem("result_limit")
+            if "result_limit" not in result.coverage.reasons:
+                result.coverage.reasons.append("result_limit")
             result.status = "partial"
             result.next_action = "Request a smaller neighborhood or inspect one model."
-            if len(result.model_dump_json().encode()) > 65536:
-                result.nodes.clear()
-                result.edges.clear()
+            if len(json.dumps(result.model_dump()).encode()) > 65536:
                 result.coverage.search = "partial"
+                if result.root in self._twins:
+                    # Drop whole paths, preserving closure and the first verified link.
+                    while result.edges and len(json.dumps(result.model_dump()).encode()) > 65536:
+                        result.edges.pop()
+                        self._prune()
+                else:
+                    result.nodes.clear()
+                    result.edges.clear()
         return result

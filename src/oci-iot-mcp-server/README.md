@@ -71,6 +71,20 @@ is necessary to establish a measured value.
   with property observation metadata when available. Report missing times
   explicitly. Stored measurements may be old. Other payloads are omitted.
 
+Twin traces verify the exact active root, a relationship and its opposite
+endpoint before expanding model definitions. A configured link can survive
+slow model reads with `declaration: unknown`. Check `coverage.search` for
+topology and `coverage.definitions` for model detail. A partial search with
+no links leaves connectivity unknown. A conflicting record can retract a link.
+
+Readings require a verified twin and model with a supported measurement.
+The tool makes at most one content request, with metadata. It accepts an
+identity-encoded UTF-8 JSON object up to 1 MiB, 64 levels and 100,000 structural
+tokens. The provisional byte limit applies before SDK parsing. The tool
+reports `content_limit`, `invalid_content`, `content_timeout` and `empty_content`
+separately. `missing_timestamp` means a value lacks a verified observation time.
+Never substitute zero for unavailable content.
+
 Searches stop at 32 SDK operations, 12 specifications or a 15-second budget
 for starting new reads. An in-flight read may take longer. Graphs are limited
 to 40 nodes, 60 edges and 64 KiB of projected data. Inventory and measurements
@@ -80,7 +94,17 @@ Inventory previews stop once the output limit is reached with more pages
 pending. Throttling (`rate_limited`) or denial (`access_denied`) stops further
 SDK work for that tool call. Wait after throttling and narrow a partial
 result by name, direction or depth. Queries span multiple
-reads and do not provide a transactional snapshot.
+reads and do not provide a transactional snapshot. Denial or a changed
+credential binding suppresses all evidence from the call.
+
+Restricted reads use 3-second connect and 5-second idle read timeouts without
+automatic retries. Content reads also check elapsed time against 15 seconds
+between blocking operations. This cannot interrupt an in-flight socket read.
+The worker retains its single-call lock until it exits, including after client
+cancellation. Debug logs separate SDK operations and send attempts, record
+monotonic phase offsets and report the first retained link's verification
+time separately from total worker time. Offsets overlap. The response arrives
+only when the tool returns. Measure any harness waits separately.
 
 An optional client preference is “Group by line, lead with exceptions, preserve
 the original units and show the path on request.” A local glossary can map
