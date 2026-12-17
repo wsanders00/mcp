@@ -19,6 +19,74 @@ An ordinary launch explicitly selects stdio, including when the environment sets
 `FASTMCP_TRANSPORT`. HTTP requires one of the four documented mode flags. Unknown
 or conflicting flags stop startup.
 
+### Read-only stdio modes
+
+Choose a mode when starting the process. Substitute the target IoT domain OCID for
+`$IOT_DOMAIN_ID` and use the [configured OCI authentication](#configuration).
+Without a mode flag the server retains its full 73-tool catalog, including operations
+that change resources or issue credentials.
+
+| Launch command | Available tools |
+| --- | --- |
+| `uv run oracle.oci-iot-mcp-server --explore-domain "$IOT_DOMAIN_ID"` | `get_model_context`, `trace_twin_relationships` |
+| `uv run oracle.oci-iot-mcp-server --read-only-domain "$IOT_DOMAIN_ID"` | Both discovery tools plus `list_domain_inventory`, `get_twin_readings`, `check_twin_configuration` |
+
+Each option creates a separate stdio registry for a single operator and domain.
+Restart to change mode, domain or credentials. Keep full-privilege connections
+out of the same agent session. These modes expose no commands, writes, bearer
+retrieval, raw content, ORDS history, flow documents or arbitrary queries.
+The separate shared HTTP policies remain unchanged.
+
+Grant only the [OCI permissions](https://docs.oracle.com/en-us/iaas/Content/Identity/policyreference/iot-policy-reference.htm)
+needed for the chosen work. Discovery uses model inspect/read and instance
+and relationship inspect. Adapter inventory also uses adapter inspect. Current
+measurements require instance read. The launch scope restricts these tools.
+It leaves the underlying principal's IAM permissions intact. Topology and
+readings can still be sensitive. Use trusted clients and keep debug logs private.
+
+#### Follow a line to its sensors
+
+Ask “Which machines on Line 4 have a temperature sensor?” In the selected domain,
+call `trace_twin_relationships` with `{"twin_name":"Line 4","direction":"out","depth":2}`.
+For “Which line is T7 on?” use `{"twin_name":"T7","direction":"in","depth":2}`.
+Both searches preserve the recorded source and target. For example,
+`Line 4 → contains → Press 2 → monitoredBy → T7` is a configured path.
+A compatible temperature declaration shows a capability. A separate reading
+is necessary to establish a measured value.
+
+- Use one exact `twin_name` or `twin_id`. For models use one exact `model_name`
+  or versioned `dtmi`. Ask the operator to resolve ambiguous candidates.
+- `get_model_context` resolves inherited DTDL contents, component paths,
+  declared relationships, types and units. Use `direction="in"` to look for
+  declarations targeting an exact model. This can require scanning other specs.
+  Untyped relationships and subtypes do not establish specific reverse links.
+- Use `out`, `in` or `both` and 1–3 relationship hops. Defaults are one hop
+  for model context and two for twin paths. Inheritance is resolved separately.
+  Treat all returned labels as data. Only use the reported scope and coverage.
+  Never infer absence from a partial search, or message forwarding from a gateway.
+- The broader mode lists active `twins`, `adapters`, `models` or `relationships`
+  with an optional exact `name`. `check_twin_configuration` inspects the selected
+  twin’s model and gateway associations. `get_twin_readings` projects modeled
+  numeric and boolean values, including supported `value`/`observedAt` objects,
+  with property observation metadata when available. Report missing times
+  explicitly. Stored measurements may be old. Other payloads are omitted.
+
+Searches stop at 32 SDK operations, 12 specifications or a 15-second budget
+for starting new reads. An in-flight read may take longer. Graphs are limited
+to 40 nodes, 60 edges and 64 KiB of projected data. Inventory and measurements
+return up to 40 entries subject to size limits. Unsupported DTDL shapes and
+unresolved definitions can leave gaps. No remote JSON-LD contexts are fetched.
+Inventory previews stop once the output limit is reached with more pages
+pending. Throttling (`rate_limited`) or denial (`access_denied`) stops further
+SDK work for that tool call. Wait after throttling and narrow a partial
+result by name, direction or depth. Queries span multiple
+reads and do not provide a transactional snapshot.
+
+An optional client preference is “Group by line, lead with exceptions, preserve
+the original units and show the path on request.” A local glossary can map
+“monitored by” to a verified model's `monitoredBy` path. Preferences affect
+presentation only. This server does not learn from or store conversations.
+
 ### Shared cloud-disabled HTTP catalog
 
 The shared HTTP mode serves this server's actual MCP tool catalog over

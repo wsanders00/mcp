@@ -3269,6 +3269,19 @@ def health_check():
 
 def main():
     """Main function to run the MCP server."""
+    discovery_modes = {"--explore-domain", "--read-only-domain"}
+    if discovery_modes.intersection(sys.argv[1:]):
+        if len(sys.argv) != 3 or sys.argv[1] not in discovery_modes:
+            raise SystemExit(2)
+        from .discovery import build_discovery
+
+        try:
+            discovery = build_discovery(sys.argv[2], everyday=sys.argv[1] == "--read-only-domain")
+        except Exception:
+            raise SystemExit("Discovery requires one valid domain and a stable OCI configuration.") from None
+        # FastMCP's optional banner checks for updates over the network.
+        discovery.run(transport="stdio", show_banner=False)
+        return
     modes = {"--shared-http", "--shared-http-read-only", "--shared-http-cloud-disabled", "--offline-fixture-http"}
     if sys.argv[1:] and sum(arg in modes for arg in sys.argv[1:]) != 1:
         raise SystemExit(2)

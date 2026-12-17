@@ -14,6 +14,8 @@
 
 ### Added
 
+- Add opt-in, domain-scoped `--explore-domain` and `--read-only-domain` stdio modes. Both expose DTDL model discovery and directed twin paths. The five-tool mode also offers active inventory, modeled measurements with observation times and configuration checks. Existing full and HTTP catalogs are unchanged.
+
 - Add operator-guided IAM issuer discovery, domain readiness guidance and MCP effect hints. Expose page metadata on domain, group and work-request lists through `include_page_info`.
 - Preserve ETags, provisioning request IDs, work progress, domain settings and model associations. Report sampled counts and partial data sources. Readiness distinguishes token reuse, available observations and current reporting.
 
